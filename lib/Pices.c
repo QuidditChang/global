@@ -392,6 +392,8 @@ static double phase_fraction_change(struct All_variables *E,
     return change;
 }
 
+#include "Pices_thermal_audit.h"
+
 /* Trial updates never modify Tp. Each retry starts from the same frozen
  * coefficients; coefficients are rebuilt for the next accepted substep. */
 static double eba_heat_stage(struct All_variables *E,double *g,const double *old,
@@ -401,8 +403,10 @@ static double eba_heat_stage(struct All_variables *E,double *g,const double *old
     double ds,maxrate=0,change,totals[5],storage=0,boundary=0;
     double *capacity=array(E,ng),*conductivity=array(E,ng),*fraction=array(E,ng*PHASE_TRANSITIONS);
     double energy_old_mass=energy(E,old);
+    pta_stage(E,old,"heat_before_capacity",-1);
     assemble(E,old);
     diagnostics.values[PD_REBASE]+=energy(E,old)-energy_old_mass;
+    pta_stage(E,old,"heat_after_capacity",-1);
     memcpy(capacity,E->pices.gp_capacity,ng*sizeof(double));memcpy(conductivity,E->pices.gp_k,ng*sizeof(double));
     memcpy(fraction,E->pices.gp_fraction,ng*PHASE_TRANSITIONS*sizeof(double));
     heat_load(E,old,rhs,totals);
@@ -1027,7 +1031,10 @@ void pices_advance(struct All_variables *E)
     ns=E->pices.eba?1:(int)ceil(dt/E->pices.dt_heat);if(ns<1) ns=1;
     g=array(E,nn+1);old=array(E,nn+1);dg=array(E,nn+1);mapped=array(E,nn+1);rhs=array(E,nn+1);previous=array(E,nn+1);
     for(n=1;n<=nn;n++) previous[n]=E->T[1][n];
+    pta_stage(E,previous,"entry_previous_capacity",-1);
     if(E->pices.eba)assemble(E,previous);
+    pta_stage(E,previous,"before_transport",-1);
+    pta_faces(E,previous,"before_transport");
     before=energy(E,previous);
     diagnostics.valid=0;diagnostics.step=E->monitor.solution_cycles;
     memset(diagnostics.values,0,sizeof(diagnostics.values));
@@ -1058,16 +1065,18 @@ void pices_advance(struct All_variables *E)
     temperatures_conform_bcs(E);
     project(E,E->trace.extraq[1][E->pices.slot],g,1,E->T[1]);
     advected=energy(E,g);remaining=dt;
+    pta_stage(E,g,"after_remap",-1);
     stage_minima(E,g,"after_remap",-1);
     if(E->pices.p4 && E->pices.ta_before_heat && E->control.lith_age) {
         pices_assimilate(E,g,dt);
         stage_minima(E,g,"after_ta_before_heat",-1);
     }
+    pta_stage(E,g,"after_preheat_ta",-1);
     if(E->pices.p4) {E->pices.cbf_valid=0;memset(E->pices.heat_residual,0,(E->lmesh.nel+1)*8*sizeof(double));}
     for(s=0;E->pices.eba ? remaining>0 : s<ns;s++) {
         if(s>=E->pices.max_substeps)pices_fail(E,"heat substep limit exceeded");
         memcpy(old,g,(nn+1)*sizeof(double));memset(rhs,0,(nn+1)*sizeof(double));
-        if(E->pices.eba) {ds=eba_heat_stage(E,g,old,rhs,remaining,ledger);remaining-=ds;}
+        if(E->pices.eba) {ds=eba_heat_stage(E,g,old,rhs,remaining,ledger);remaining-=ds;pta_stage(E,g,"after_heat_substep",s);}
         else {
         ds=(s==ns-1)?remaining:dt/ns;remaining-=ds;
         for(e=1;e<=E->lmesh.nel;e++) for(a=1;a<=8;a++) for(b=1;b<=8;b++)
@@ -1148,6 +1157,8 @@ void pices_advance(struct All_variables *E)
         for(e=1;e<=E->lmesh.nel;e++)for(a=0;a<PD_NQ;a++)
             diagnostics.q[e*PD_NQ+a]/=dt*diagnostics.volume[e];
         diagnostics.valid=1;
+        pta_stage(E,g,"accepted",-1);
+        pta_sources(E,dt);
         if(E->parallel.me==0) {
             fprintf(E->fp,"PICES_DIAGNOSTICS step=%d stage=accepted_step scope=global energy=frozen_capacity_T source=accepted_step_average",diagnostics.step);
             for(a=0;a<PD_NVALUES;a++)fprintf(E->fp," %s=%.17g",pices_diagnostic_names[a],v[a]);

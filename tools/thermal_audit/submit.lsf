@@ -1,0 +1,30 @@
+#!/bin/bash
+#BSUB -J Vis7_thermal_diag
+#BSUB -q medium
+#BSUB -n 400
+#BSUB -R "span[ptile=40]"
+#BSUB -x
+#BSUB -W 3:00
+#BSUB -o Vis7_thermal_diag.out
+#BSUB -e Vis7_thermal_diag.err
+set -eo pipefail
+: "${LSB_JOBID:?Submit with bsub}"
+: "${SOURCE_RUNROOT:?Original model path required}"
+CODE_DIR=${CODE_DIR:-/work/ess-zhangkd/CitcomS/builds/global/vis7-thermal-audit}
+for variable in ${!PICES_@}; do unset "$variable"; done
+module load intel/2018.4 mpi/intel/2018.4
+module load hdf5/1.8.18-parallel-intel-18.4
+MPI_LIB=$(ldd "$CODE_DIR/install/bin/mpipycitcoms" | awk '$1=="libmpi.so.12" {print $3}')
+case "$MPI_LIB" in /share/intel/*/mpi/intel64/lib/libmpi.so.12) ;; *) echo "Unexpected MPI: $MPI_LIB" >&2; exit 1;; esac
+MPI_ROOT=$(cd "$(dirname "$MPI_LIB")/.." && pwd -P)
+export PATH="$MPI_ROOT/bin:$PATH" LD_LIBRARY_PATH="$MPI_ROOT/lib:${LD_LIBRARY_PATH:-}"
+export I_MPI_ROOT="$MPI_ROOT" I_MPI_HYDRA_BRANCH_COUNT=39 I_MPI_LSF_USE_COLLECTIVE_LAUNCH=1
+export CITCOMS_SOLVER_PATH="$PATH" CITCOMS_SOLVER_LD_LIBRARY_PATH="$LD_LIBRARY_PATH"
+unset PYTHONHOME PYTHONPATH
+module load python/anaconda3/2020.11
+unset PYTHONHOME PYTHONPATH
+export PYTHONNOUSERSITE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+args=(--source "$SOURCE_RUNROOT" --code "$CODE_DIR" --steps "${DIAG_STEPS:-50}" --mpiexec "$MPI_ROOT/bin/mpiexec.hydra")
+if [ -n "${RESTART_STEP:-}" ]; then args+=(--step "$RESTART_STEP"); fi
+if [ -n "${DIAG_RUNROOT:-}" ]; then args+=(--root "$DIAG_RUNROOT"); fi
+exec python3 -u "$CODE_DIR/tools/thermal_audit/run.py" "${args[@]}"

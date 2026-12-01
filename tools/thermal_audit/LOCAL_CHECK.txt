@@ -1,0 +1,15 @@
+Local validation, 2026-12-01
+Base production commit: 59ba6085241cd28a8f5e8bb016474e7761b7a118
+PASS: production Pices.c and Pices_checkpoint.c compile syntax checks.
+PASS: analytic production diagnostic kernel on 1 and 2 OpenMPI ranks;
+      per-band storage, native-face areas, volume/advective/conductive flux,
+      temperature field unchanged.
+PASS: synthetic complete 384-rank checkpoint preparation, same-filesystem
+      hardlinks, original files unchanged, refusal to overwrite destinations.
+PASS: incomplete and invalid-rank checkpoints refused.
+PASS: report completion checks, successful synthetic report/plot generation,
+      intentional diagnostic-on/off mismatch rejected.
+PASS: Python compilation and LSF shell syntax.
+LIMIT: no original production checkpoint payloads are mounted locally.
+      Full Pyre/HPC build and 384-rank replay are checked by HPC build/job.
+      This is not a claim of a completed production-scale local simulation.
