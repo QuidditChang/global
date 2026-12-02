@@ -53,7 +53,7 @@ static void pta_faces(struct All_variables *E,const double *T,const char *stage)
    local[j*6+(side?4:5)]+=-k*(tu-tl)/(upper-lower)*sum;
    if(side)for(a=0;a<4;a++) {
     double cap,vr;n=E->ien[1][e].node[a+5];iz=(n-1)%E->lmesh.noz+1;
-    cap=E->refstate.rho[iz]*E->refstate.heat_capacity[iz];vr=E->V[1][3][n];
+    cap=E->refstate.rho[iz]*E->refstate.heat_capacity[iz];vr=E->sphere.cap[1].V[3][n];
     local[j*6]+=area[a];local[j*6+1]+=vr*area[a];
     local[j*6+2]+=cap*T[n]*vr*area[a];
     local[j*6+3]+=cap*(T[n]+E->data.Ttop/E->data.ref_temperature)*vr*area[a];
