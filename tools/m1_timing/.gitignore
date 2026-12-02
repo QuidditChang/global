@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+result_*.path
+results/
+m1_timing_*.out
+m1_timing_*.err

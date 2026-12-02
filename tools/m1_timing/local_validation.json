@@ -1,0 +1,33 @@
+{
+  "status": "PASS",
+  "date": "2026-12-02",
+  "base_commit": "59ba6085241cd28a8f5e8bb016474e7761b7a118",
+  "native_build": "local O1 standalone CitcomSFull compilation/link succeeded",
+  "mpi_validation": {
+    "ranks": 12,
+    "mesh_nodes_per_cap": [
+      5,
+      5,
+      5
+    ],
+    "advance_steps": 2,
+    "accepted_heat_substeps_per_step": 5,
+    "cases": [
+      "original production Pices.c",
+      "instrumented timing disabled",
+      "instrumented timing enabled"
+    ],
+    "comparison": "48 checkpoint/state files per comparison byte-identical",
+    "standalone_exit_code": 8,
+    "note": "Legacy standalone exit code; validated completion and output. HPC Pyre launcher requires exit 0."
+  },
+  "python_tests": [
+    "wrapper call/return preservation",
+    "critical-rank stage aggregation",
+    "checkpoint equality",
+    "missing-rank rejection"
+  ],
+  "scope": "Small-grid correctness validation only; actual M1 restart and production performance require the user-submitted HPC experiment.",
+  "layout_regression": "PASS: relocated package tests and shell syntax",
+  "checkpoint_source_regression": "PASS: compiled production compatibility function accepts explicitly permitted M1 base only when other metadata is exact; rejects missing opt-in, physics mismatch and unlisted source"
+}

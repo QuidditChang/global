@@ -1,0 +1,44 @@
+#!/bin/bash
+#BSUB -J M1_TIMING_120x2
+#BSUB -q medium
+#BSUB -x
+#BSUB -n 400
+#BSUB -R "span[ptile=40]"
+#BSUB -W 4:00
+#BSUB -o m1_timing_%J.out
+#BSUB -e m1_timing_%J.err
+set -euo pipefail
+: "${LSB_JOBID:?Submit through bsub}"
+: "${SOURCE_RUNROOT:?Original M1 path required}"
+CODE_DIR=${CODE_DIR:-/work/ess-zhangkd/CitcomS/builds/global/m1-runtime-profile}
+PACKAGE="$CODE_DIR/tools/m1_timing"
+BUILD="$CODE_DIR"
+test "$(cat "$CODE_DIR/pices-p0-build.commit")" = "$(git -C "$CODE_DIR" rev-parse HEAD)"
+grep -q '_M1Timing' "$CODE_DIR/install/lib/python2.6/site-packages/CitcomS/Controller.py"
+grep -aFq 'c_rank_%04d.jsonl' "$CODE_DIR/install/bin/mpipycitcoms"
+SOURCE=$(readlink -f "$SOURCE_RUNROOT")
+OUT=${DIAG_RUNROOT:-${SOURCE}_TIMING_DIAG}
+module load intel/2018.4 mpi/intel/2018.4 hdf5/1.8.18-parallel-intel-18.4
+MPI_LIB=$(ldd "$BUILD/install/bin/mpipycitcoms" | awk '$1=="libmpi.so.12" {print $3}')
+case "$MPI_LIB" in /share/intel/*/mpi/intel64/lib/libmpi.so.12) ;; *) echo "Unexpected MPI: $MPI_LIB" >&2; exit 1;; esac
+MPI_ROOT=$(cd "$(dirname "$MPI_LIB")/.." && pwd -P)
+export I_MPI_ROOT="$MPI_ROOT" PATH="$MPI_ROOT/bin:$PATH" LD_LIBRARY_PATH="$BUILD/install/lib:$MPI_ROOT/lib:${LD_LIBRARY_PATH:-}"
+export I_MPI_HYDRA_BRANCH_COUNT=39 I_MPI_LSF_USE_COLLECTIVE_LAUNCH=1 LSB_STDOUT_DIRECT=y
+unset PYTHONHOME PYTHONPATH
+module load python/anaconda3/2020.11
+unset PYTHONHOME PYTHONPATH
+export PYTHONNOUSERSITE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+ARGS=()
+if [ -n "${RESTART_STEP:-}" ]; then ARGS=(--step "$RESTART_STEP"); fi
+python3 "$PACKAGE/prepare.py" --source "$SOURCE" --output "$OUT" --steps "${DIAG_STEPS:-120}" --warmup "${WARMUP_STEPS:-20}" "${ARGS[@]}"
+mkdir -p "$OUT/driver"
+cp "$PACKAGE/submit.lsf" "$PACKAGE/README.md" "$PACKAGE/local_validation.json" "$OUT/driver/"
+git -C "$CODE_DIR" rev-parse HEAD > "$OUT/solver_commit.txt"
+git -C "$CODE_DIR" diff > "$OUT/driver/solver_changes.patch"
+sha256sum "$BUILD/install/bin/mpipycitcoms" > "$OUT/driver/solver_binary.sha256"
+printf 'M1 diagnostic directory: %s\n' "$OUT"
+# Preserve the same mesh, physics, output frequencies and host/rank layout in both cases.
+python3 "$PACKAGE/launch.py" run --root "$OUT/control" --install "$BUILD/install" --source "$SOURCE" --mpiexec "$MPI_ROOT/bin/mpiexec.hydra" --timing 0
+python3 "$PACKAGE/launch.py" run --root "$OUT/diagnostic" --install "$BUILD/install" --source "$SOURCE" --mpiexec "$MPI_ROOT/bin/mpiexec.hydra" --timing 1
+python3 "$PACKAGE/summarize.py" "$OUT"
+echo "M1_TIMING_COMPLETE $OUT"

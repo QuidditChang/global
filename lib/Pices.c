@@ -18,6 +18,7 @@
 #include "lith_age.h"
 #include "pices_coverage_stats.h"
 #include "Steinberger_nuref.h"
+#include "m1_timing.h"
 void thermal_heat_sources(struct All_variables *, int, double *, double *, double *);
 
 void temperatures_conform_bcs(struct All_variables *);
@@ -244,7 +245,7 @@ static void phase_coefficients(struct All_variables *E,int e,int g,
  * The accumulated element absolute row sums bound the assembled |A| rows:
  * shared physical elements occur once; opposite-signed entries may cancel
  * after assembly, so this bound is conservative rather than an equality. */
-static void assemble(struct All_variables *E,const double *field)
+static void assemble_timed_impl(struct All_variables *E,const double *field)
 {
     struct Shape_function GN;
     struct Shape_function_dx dx;
@@ -340,10 +341,18 @@ static void assemble(struct All_variables *E,const double *field)
     p->min_edge=reduce(E,edge,MPI_MIN);
 }
 
+static void assemble(struct All_variables *E,const double *field)
+{
+ pt_push("assemble");
+ assemble_timed_impl(E,field);
+ pt_pop();
+}
+
+
 /* Element heating follows the established EBA quadrature convention. The
  * shared source routines use actual velocity; only their temperature view is
  * switched to the frozen heat-stage field. No legacy CBF residual is called. */
-static void heat_load(struct All_variables *E,const double *field,double *load,double totals[5])
+static void heat_load_timed_impl(struct All_variables *E,const double *field,double *load,double totals[5])
 {
     int e,a,g,z,n; struct Shape_function GN;struct Shape_function_dx dx;
     struct Shape_function_dA omega; double rtf[4][9],tg[9],rho[9],cp[9],k[9],kap[9];
@@ -376,6 +385,14 @@ static void heat_load(struct All_variables *E,const double *field,double *load,d
     free(adi);free(visc);free(raw);
 }
 
+static void heat_load(struct All_variables *E,const double *field,double *load,double totals[5])
+{
+ pt_push("heat_load");
+ heat_load_timed_impl(E,field,load,totals);
+ pt_pop();
+}
+
+
 /* Only phases coupled to the heat solve constrain its substep. Density-only
  * pPv remains active in buoyancy without imposing a new thermal restriction. */
 static double phase_fraction_change(struct All_variables *E,
@@ -394,11 +411,13 @@ static double phase_fraction_change(struct All_variables *E,
 
 /* Trial updates never modify Tp. Each retry starts from the same frozen
  * coefficients; coefficients are rebuilt for the next accepted substep. */
-static double eba_heat_stage(struct All_variables *E,double *g,const double *old,
+static double eba_heat_stage_timed_impl(struct All_variables *E,double *g,const double *old,
     double *rhs,double remaining,double ledger[7])
 {
     int e,a,b,n,j,attempt,nn=E->lmesh.nno,ng=(E->lmesh.nel+1)*8;
     double ds,maxrate=0,change,totals[5],storage=0,boundary=0;
+    double pt_local_rate=0,pt_cap=0,pt_k=0,pt_phase=0,pt_invalid=0;
+    int pt_node=0,pt_cap_gp=0,pt_k_gp=0;
     double *capacity=array(E,ng),*conductivity=array(E,ng),*fraction=array(E,ng*PHASE_TRANSITIONS);
     double energy_old_mass=energy(E,old);
     assemble(E,old);
@@ -412,30 +431,35 @@ static double eba_heat_stage(struct All_variables *E,double *g,const double *old
     for(n=1;n<=nn;n++) if(!fixed(E,n)) {
         double rate=fabs(rhs[n]/E->pices.mass[n]);
         if(!isfinite(rate)) pices_fail(E,"nonfinite heat/source rate");
-        if(rate>maxrate)maxrate=rate;
+        if(rate>maxrate){maxrate=rate;if(pt_active)pt_node=n;}
     }
+    pt_local_rate=maxrate;
     maxrate=reduce(E,maxrate,MPI_MAX);ds=fmin(remaining,E->pices.dt_heat);
     if(maxrate>0)ds=fmin(ds,.01/maxrate);
     for(attempt=0;attempt<50;attempt++) {
+        pt_cap=pt_k=pt_phase=pt_invalid=0;pt_cap_gp=pt_k_gp=0;
         change=0;
         for(n=1;n<=nn;n++) {
             g[n]=fixed(E,n)?old[n]:old[n]+ds*rhs[n]/E->pices.mass[n];
             if(!pices_temperature_valid(E,g[n]))change=DBL_MAX;
         }
+        pt_invalid=(change!=0);
         change=reduce(E,change,MPI_MAX);
         if(change==0) {
             assemble(E,g);
             for(j=8;j<ng;j++) {
                 double c=fabs(E->pices.gp_capacity[j]/capacity[j]-1)/.1;
                 double k=fabs(E->pices.gp_k[j]/conductivity[j]-1)/.1;
+                if(pt_active){if(c>pt_cap){pt_cap=c;pt_cap_gp=j;}if(k>pt_k){pt_k=k;pt_k_gp=j;}}
                 change=fmax(change,fmax(c,k));
             }
-            change=fmax(change,phase_fraction_change(
-                E,E->pices.gp_fraction,fraction,ng));
+            pt_phase=phase_fraction_change(E,E->pices.gp_fraction,fraction,ng);
+            change=fmax(change,pt_phase);
             change=reduce(E,change,MPI_MAX);
         }
         /* Restore frozen M and kappa for update accounting and Tp relaxation. */
         assemble(E,old);
+        if(pt_active)fprintf(pt_heat,"{\"step\":%d,\"rank\":%d,\"attempt\":%d,\"remaining\":%.17g,\"ds\":%.17g,\"dt_heat\":%.17g,\"maxrate_global\":%.17g,\"maxrate_local\":%.17g,\"rate_node\":%d,\"capacity_ratio_local\":%.17g,\"capacity_gp\":%d,\"k_ratio_local\":%.17g,\"k_gp\":%d,\"phase_ratio_local\":%.17g,\"invalid_local\":%d,\"accepted\":%d}\n",E->monitor.solution_cycles,E->parallel.me,attempt,remaining,ds,E->pices.dt_heat,maxrate,pt_local_rate,pt_node,pt_cap,pt_cap_gp,pt_k,pt_k_gp,pt_phase,(int)pt_invalid,change<=1);
         if(change<=1)break;
         ds*=.5;
     }
@@ -458,6 +482,17 @@ static double eba_heat_stage(struct All_variables *E,double *g,const double *old
     free(capacity);free(conductivity);free(fraction);return ds;
 }
 
+static double eba_heat_stage(struct All_variables *E,double *g,const double *old,
+    double *rhs,double remaining,double ledger[7])
+{
+ double result;
+ pt_push("eba_heat_stage");
+ result=eba_heat_stage_timed_impl(E,g,old,rhs,remaining,ledger);
+ pt_pop();
+ return result;
+}
+
+
 static double interp(const int *nodes,const double *w,const double *field)
 { int a; double t=0; for(a=1;a<=8;a++) t+=w[a]*field[nodes[a]]; return t; }
 
@@ -465,7 +500,7 @@ static double interp(const int *nodes,const double *w,const double *field)
  * fallback is the current grid temperature for absolute maps, NULL for signed
  * increments. Zero support retains that temperature (reference PICES policy)
  * or contributes zero increment; it never fabricates particle support. */
-static void project(struct All_variables *E,const double *values,double *out,int boundary,const double *fallback)
+static void project_timed_impl(struct All_variables *E,const double *values,double *out,int boundary,const double *fallback)
 {
     int p,a,n,nodes[9],e; double w[9];
     if(E->pices.consistent_projection){pices_consistent_project(E,values,out,boundary);return;}
@@ -514,6 +549,14 @@ static void project(struct All_variables *E,const double *values,double *out,int
     if(zero_free && fallback) fprintf(E->fp,"PICES_UNCOVERED step=%d rank=%d nodes=%d first_node=%d theta=%.17g phi=%.17g radius=%.17g retained_T_nd=%.17g policy=retain_grid_zero_increment_v1\n",E->monitor.solution_cycles,E->parallel.me,zero_free,first_zero,E->sx[1][1][first_zero],E->sx[1][2][first_zero],E->sx[1][3][first_zero],out[first_zero]);
     free(saved_fallback); free(saved_boundary); free(den); free(covered);
 }
+
+static void project(struct All_variables *E,const double *values,double *out,int boundary,const double *fallback)
+{
+ pt_push("project");
+ project_timed_impl(E,values,out,boundary,fallback);
+ pt_pop();
+}
+
 
 static double energy(struct All_variables *E,const double *field)
 {
@@ -701,7 +744,7 @@ static void empty_audit(struct All_variables *E,const int *count)
  * or change composition while diagnosing an empty element. */
 static int *coverage_before;
 static int coverage_before_valid, coverage_before_particles;
-static void capture_particle_coverage(struct All_variables *E)
+static void capture_particle_coverage_timed_impl(struct All_variables *E)
 {
     int p,e;
     if(!E->composition.on)return;
@@ -714,6 +757,14 @@ static void capture_particle_coverage(struct All_variables *E)
     }
     coverage_before_particles=E->trace.ntracers[1];coverage_before_valid=1;
 }
+
+static void capture_particle_coverage(struct All_variables *E)
+{
+ pt_push("capture_particle_coverage");
+ capture_particle_coverage_timed_impl(E);
+ pt_pop();
+}
+
 
 /* Counters describe this process lifetime, not checkpoint-persisted history. */
 /* Optional global histogram and one-step transition census, not a sampler.
@@ -984,7 +1035,7 @@ void pices_limit_timestep(struct All_variables *E)
 
 /* Read-only operator-stage minima. Locations use the owning rank and local
  * index; no persistent particle ID is implied. K units match profile output. */
-static void stage_minima(struct All_variables *E,const double *g,const char *stage,int substep)
+static void stage_minima_timed_impl(struct All_variables *E,const double *g,const char *stage,int substep)
 {
     struct {double value;int rank;} local,global;
     int kind,i,index=0,nn=E->lmesh.nno;
@@ -1010,6 +1061,14 @@ static void stage_minima(struct All_variables *E,const double *g,const char *sta
     }
 }
 
+static void stage_minima(struct All_variables *E,const double *g,const char *stage,int substep)
+{
+ pt_push("stage_minima");
+ stage_minima_timed_impl(E,g,stage,substep);
+ pt_pop();
+}
+
+
 void pices_advance(struct All_variables *E)
 {
     int n,e,a,b,p,s,ns,nodes[9];
@@ -1020,6 +1079,7 @@ void pices_advance(struct All_variables *E)
     double before,advected,heated,mismatch=0,submax=0,tmin=DBL_MAX,tmax=-DBL_MAX;
     FILE *f;
     if(!E->pices.initialized) pices_fail(E,"PICES not initialized");
+    pt_begin(E);
     f=fopen("rheo.dat","r"); if(f) { fclose(f); pices_fail(E,"rheo.dat temperature edits unsupported"); }
     if(!(dt>0) || !isfinite(dt)) pices_fail(E,"invalid timestep");
     cfl=checked_particle_cfl(E,dt,&legacy_cfl);
@@ -1041,15 +1101,15 @@ void pices_advance(struct All_variables *E)
     pices_volume_audit_begin(E);
     pices_composition_volume_begin(E);
     capture_particle_coverage(E);
-    tracer_move_particles(E);
+    PT_CALL("tracer_move",tracer_move_particles(E));
     pices_volume_audit_moved(E);
     /* Reclassify once at the arrival age, before conductivity is evaluated.
      * Like TA, this temporary clock view does not commit the accepted step. */
     {
         double time=E->monitor.elapsed_time;
         E->monitor.elapsed_time=time+dt;
-        if(E->trace.reclassify_flavors) lith_age_conform_tbc(E);
-        tracer_update_composition(E);
+        if(E->trace.reclassify_flavors) {PT_CALL("lith_age_reclassify",lith_age_conform_tbc(E));}
+        PT_CALL("composition_update",tracer_update_composition(E));
         pices_volume_audit_rebuilt(E);
         composition_check(E);
         E->monitor.elapsed_time=time;
@@ -1060,7 +1120,7 @@ void pices_advance(struct All_variables *E)
     advected=energy(E,g);remaining=dt;
     stage_minima(E,g,"after_remap",-1);
     if(E->pices.p4 && E->pices.ta_before_heat && E->control.lith_age) {
-        pices_assimilate(E,g,dt);
+        PT_CALL("temperature_assimilation",pices_assimilate(E,g,dt));
         stage_minima(E,g,"after_ta_before_heat",-1);
     }
     if(E->pices.p4) {E->pices.cbf_valid=0;memset(E->pices.heat_residual,0,(E->lmesh.nel+1)*8*sizeof(double));}
@@ -1080,6 +1140,7 @@ void pices_advance(struct All_variables *E)
         }
         }
         stage_minima(E,g,"heat_before_particle",s);
+        pt_push("particle_heat_update");
         for(n=1;n<=nn;n++)dg[n]=g[n]-old[n];
         for(p=1;p<=np;p++) {
             double factor,tau,kappa;
@@ -1098,8 +1159,10 @@ void pices_advance(struct All_variables *E)
             *tp+=sub[p]+interp(nodes,w,mapped);
             if(!pices_temperature_valid(E,*tp)) pices_fail(E,"invalid particle temperature");
         }
+        pt_pop();
         stage_minima(E,g,"after_particle_heat",s);
     }
+    pt_push("thermal_finish_diagnostics");
     if(E->control.RH!=1 && E->control.record_every>0 && E->monitor.solution_cycles%E->control.record_every==0)composition_heating_report(E);
     if(E->pices.eba) {
         ns=s;for(a=0;a<7;a++)ledger[a]=reduce(E,ledger[a],MPI_SUM);
@@ -1158,6 +1221,7 @@ void pices_advance(struct All_variables *E)
     fprintf(E->fp,"PICES_STEP step=%d rank=%d time=%.17g dt=%.17g substeps=%d particles=%d cfl=%.17g Tmin=%.17g Tmax=%.17g mismatch=%.17g subgrid_max=%.17g remap_energy=%.17g heat_energy=%.17g derivative=heat_stage_only cfl_legacy=%.17g cfl_target=%.17g cfl_metric=element_min_edge_max_nodal_speed\n",E->monitor.solution_cycles,E->parallel.me,(double)E->monitor.elapsed_time,dt,ns,np,cfl,reduce(E,tmin,MPI_MIN),reduce(E,tmax,MPI_MAX),reduce(E,mismatch,MPI_MAX),reduce(E,submax,MPI_MAX),advected-before,heated-advected,legacy_cfl,E->pices.cfl);
     fflush(E->fp);
     free(g);free(old);free(dg);free(mapped);free(rhs);free(previous);free(sub);
+    pt_pop();pt_end(E,ns);
 }
 
 /* Full checkpoint already restored Tp: rebuild only nonpersistent geometry. */
