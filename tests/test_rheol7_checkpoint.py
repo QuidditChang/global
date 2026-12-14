@@ -12,6 +12,8 @@ root=Path(__file__).resolve().parents[1]
 source=(root/'lib/Pices_checkpoint.c').read_text()
 coupled=source[source.index('int pices_checkpoint_coupled('):source.index('static int schema(')]
 fingerprint=source[source.index('static void fingerprint('):source.index('static void metadata_policy(')]
+legacy=fingerprint.replace('rheol_family_v2_nd_trench7_filter410', 'rheol_family_v1').replace(
+    'static void fingerprint(', 'static void legacy_fingerprint(')
 tag_start=fingerprint.index(' /* The new baseline 7')
 tag_end=fingerprint.index(' if(strcmp(E->control.pices_stokes_inner_policy,',tag_start)
 untagged=(fingerprint[:tag_start]+fingerprint[tag_end:]).replace('static void fingerprint(', 'static void untagged_fingerprint(')
@@ -52,6 +54,12 @@ int main(void) {
  defaults(E);
  E->viscosity.RHEOL=3;assert(!pices_checkpoint_coupled(E));
  E->viscosity.RHEOL=7;assert(pices_checkpoint_coupled(E));
+ for(int mode=7;mode<=72;mode=mode==7?71:mode+1) {
+  E->viscosity.RHEOL=mode;
+  fingerprint(E,original,0);legacy_fingerprint(E,changed,0);
+  assert(strcmp(original,changed)); /* pre-filter/trench checkpoint */
+ }
+ E->viscosity.RHEOL=7;
  fingerprint(E,original,0);untagged_fingerprint(E,untagged,0);
  assert(strcmp(original,untagged)); /* historical7 cannot silently become baseline7 */
  E->viscosity.rheol7_layer_factors[0]=9.;E->viscosity.rheol7_poly_a[0]=9.;
@@ -77,7 +85,7 @@ int main(void) {
 '''
 with tempfile.TemporaryDirectory() as temporary:
     path=Path(temporary)
-    (path/'fingerprint.c').write_text(prefix+coupled+fingerprint+untagged+main)
+    (path/'fingerprint.c').write_text(prefix+coupled+fingerprint+legacy+untagged+main)
     subprocess.run(['mpicc','-std=gnu99','-I'+str(root/'lib'),str(path/'fingerprint.c'),'-lm','-o',str(path/'fingerprint')],check=True)
     subprocess.run([str(path/'fingerprint')],check=True)
 print('PASS: all-family PICES coupled selection; baseline version tag; active double coefficients '

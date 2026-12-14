@@ -7,7 +7,7 @@ from verify_p4 import boundary
 def verify(root,local=False):
     rows=json.loads((root/'input/matrix.json').read_text())['cases']
     require([(r['name'],r['first'],r['last']) for r in rows]==[('continuous',1,4),('split',1,2),('restart',3,4)],'matrix')
-    states={};summary={};compared=0
+    states={};summary={};compared=0;schemas=set()
     for row in rows:
         name=row['name'];d=root/name;first,last=row['first'],row['last'];cfg=config(d/'case.cfg')
         require((d/'case.cfg').read_bytes()==(root/'input'/(name+'.cfg')).read_bytes(),'cfg identity')
@@ -42,8 +42,9 @@ def verify(root,local=False):
                 mg=[fields(x) for x in log if x.startswith('PICES_MG_RESIDUAL ')]
                 require(bool(mg) and all(x['status']=='PASS' and 0<=float(x['actual'])<=float(x['tolerance']) for x in mg),'MG true residual')
             for step in range(first-1,last+1,2):
-                p=folder/f'PICES_P8c.chkpt.{rank}.{step}';m,live=checkpoint(p)
-                require(m['schema']==4 and m['step']==step and m['rank']==rank,'schema/rank/step')
+                p=folder/f'PICES_P8c.chkpt.{rank}.{step}';m,live=checkpoint(p,coupled_ta=True)
+                schemas.add(m['schema'])
+                require(len(schemas)==1 and m['step']==step and m['rank']==rank,'schema/rank/step')
                 states[name,rank,step]=live
                 count_by_step[step]=count_by_step.get(step,0)+m['particles']
                 colors=[int(x[0]) for x in struct.iter_unpack('=d',live[11])]
@@ -82,7 +83,7 @@ def verify(root,local=False):
     cfg=config(root/'continuous/case.cfg');log=(root/'continuous/DATA/0/log').read_text()
     ages=[float(fields(x)['age_Ma']) for x in log.splitlines() if x.startswith('PICES_TIMESTEP ')]
     scalet=6371000.**2/(4/(3300*1250))/(1e6*365.25*86400)
-    final=checkpoint(root/'continuous/DATA/0/PICES_P8c.chkpt.0.4')[0]
+    final=checkpoint(root/'continuous/DATA/0/PICES_P8c.chkpt.0.4',coupled_ta=True)[0]
     require(any(abs(a-2)<2e-6 for a in ages) and float(cfg['start_age'])-final['time']*scalet<2,'forcing-knot crossing')
     if not local:
         require((root/'launcher_exit_code.txt').read_text().strip()=='0','launcher')

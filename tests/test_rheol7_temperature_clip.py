@@ -134,7 +134,7 @@ int main(void) {
  const int modes[3]={7,71,72};
  float **eta=calloc(2,sizeof(*eta));eta[1]=calloc(2,sizeof(*eta[1]));
  E->sphere.caps_per_proc=1;E->lmesh.noz=8;E->mesh.nsd=3;
- E->data.Ttop=300.;E->data.ref_temperature=3400.;E->data.ref_viscosity=1.e21;E->data.radius_km=6371.;
+ E->data.ref_viscosity=1.e21;E->data.radius_km=6371.;
  E->refstate.has_temperature=1;E->refstate.Tref=calloc(9,sizeof(*E->refstate.Tref));
  E->ien[1]=calloc(2,sizeof(*E->ien[1]));E->T[1]=calloc(9,sizeof(*E->T[1]));
  E->sx[1][3]=calloc(9,sizeof(*E->sx[1][3]));
@@ -146,7 +146,10 @@ int main(void) {
   E->ien[1][1].node[a]=a;E->N.vpt[GNVINDEX(a,1)]=.125;
   E->sx[1][3][a]=1.-1000./6371.;E->refstate.Tref[a]=.5;
  }
+ for(int scale=0;scale<2;scale++)
  for(int mode=0;mode<3;mode++) for(int tdep=0;tdep<2;tdep++) for(int hot=0;hot<2;hot++) {
+  E->data.Ttop=scale?273.:300.;E->data.ref_temperature=scale?3127.:3400.;
+  double ref_K=E->data.Ttop+E->data.ref_temperature*.5;
   E->viscosity.RHEOL=modes[mode];E->viscosity.TDEPV=tdep;
   double t=hot?.8:.3,depth=0.,temp=0.;
   for(int a=1;a<=8;a++) {
@@ -154,9 +157,10 @@ int main(void) {
    depth+=(1.-E->sx[1][3][a])*6371.*.125;
    if(tdep)temp+=E->T[1][a]*.125;
   }
-  double expected=steinberger_nuref_mode(modes[mode],depth,2000.,1.e21,
+  double expected=steinberger_nuref_mode(modes[mode],depth,ref_K,E->data.ref_viscosity,
    E->viscosity.rheol7_layer_factors,E->viscosity.rheol7_poly_a,E->viscosity.rheol7_poly_b,E->viscosity.rheol7_poly_c);
-  if(tdep)expected=steinberger_viscosity_mode(modes[mode],depth,2000.,300.+3400.*temp,1.e21,.5,
+  if(tdep)expected=steinberger_viscosity_mode(modes[mode],depth,ref_K,
+   E->data.Ttop+E->data.ref_temperature*temp,E->data.ref_viscosity,.5,
    E->viscosity.rheol7_layer_factors,E->viscosity.rheol7_poly_a,E->viscosity.rheol7_poly_b,E->viscosity.rheol7_poly_c);
   eta[1][1]=NAN;pipeline(E,eta);
   assert(isfinite(eta[1][1]) && fabs(eta[1][1]/expected-1.)<1.e-6);
@@ -171,4 +175,4 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(['mpicc','-std=gnu99','-I'+str(root/'lib'),str(p/'dispatch.c'),'-lm','-o',str(p/'dispatch')],check=True)
     subprocess.run([str(p/'dispatch')],check=True)
 print('PASS: actual production switch and outer dispatch evaluate 7/71/72 with TDEPV on/off; '
-      'cold/hot fields use selected coefficients; non-family fallback unchanged.')
+      'cold/hot fields use selected coefficients and both cfg temperature scales; non-family fallback unchanged.')

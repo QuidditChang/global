@@ -32,6 +32,7 @@
 
 #include <math.h>
 #include <float.h>
+#include <string.h>
 #include <ctype.h>
 #include <sys/types.h>
 #include "element_definitions.h"
@@ -109,7 +110,7 @@ void validate_rheol7_settings(struct All_variables *E)
     }
     if(E->parallel.me == 0) {
         fprintf(stderr,"rheol=%d: TDEPV=%d cold_scale=%.9g hot_scale=1 "
-                "rheol_family_v1 correction=%s\n",mode,
+                "rheol_family_v1 correction=%s temperature=nd filter410=mpi_center_v2\n",mode,
                 E->viscosity.TDEPV,E->viscosity.cold_scale,
                 mode==7 ? "baseline" : (mode==71 ? "layer_constant" : "layer_quadratic"));
         for(i=0;mode!=7 && i<STEINBERGER_LAYERS;i++) {
@@ -570,11 +571,10 @@ void visc_from_T(E,EEta,propogate)
             for(i=1;i<=nel;i++)
                 for(jj=1;jj<=vpts;jj++) {
                     double depth_km = 0.0;
-                    double tref_K, temperature_nd = 0.0, viscosity;
+                    double tref_nd, temperature_nd = 0.0, viscosity;
                     for(kk=1;kk<=ends;kk++) {
                         double nodal_temperature = E->T[m][E->ien[m][i].node[kk]];
-                        /* Match rheol=3: bound the nondimensional rheology input.
-                         * Ttop and DeltaT remain cfg-driven in the Kelvin conversion. */
+                        /* Match rheol=3: bound the nondimensional rheology input. */
                         if(isfinite(nodal_temperature)) {
                             if(nodal_temperature < 0.0) nodal_temperature = 0.0;
                             if(nodal_temperature > 1.0) nodal_temperature = 1.0;
@@ -587,28 +587,21 @@ void visc_from_T(E,EEta,propogate)
                     if(!E->refstate.has_temperature)
                         rheol7_failure(E,"missing reference-state Tref",m,i,jj,
                                        depth_km,temperature_nd,NAN,NAN);
-                    tref_K = E->data.Ttop + E->data.ref_temperature
-                           * strict_rheology_reference_temperature(E,m,i,jj);
+                    tref_nd = strict_rheology_reference_temperature(E,m,i,jj);
                     if(E->viscosity.TDEPV && !isfinite(temperature_nd))
                         rheol7_failure(E,"nonfinite rheology temperature: inspect clipping checks, nodes and weights",
-                                       m,i,jj,depth_km,temperature_nd,tref_K,NAN);
-                    viscosity = steinberger_nuref_mode(E->viscosity.RHEOL,depth_km,tref_K,
-                        E->data.ref_viscosity,E->viscosity.rheol7_layer_factors,
-                        E->viscosity.rheol7_poly_a,E->viscosity.rheol7_poly_b,E->viscosity.rheol7_poly_c);
-                    if(viscosity <= 0.)
-                        rheol7_failure(E,"invalid reference viscosity",m,i,jj,
-                                       depth_km,temperature_nd,tref_K,viscosity);
-                    if(E->viscosity.TDEPV) {
-                        viscosity = steinberger_viscosity_mode(E->viscosity.RHEOL,depth_km,tref_K,
-                            E->data.Ttop + E->data.ref_temperature*temperature_nd,
-                            E->data.ref_viscosity,E->viscosity.cold_scale,
-                            E->viscosity.rheol7_layer_factors,E->viscosity.rheol7_poly_a,
-                            E->viscosity.rheol7_poly_b,E->viscosity.rheol7_poly_c);
-                    }
+                                       m,i,jj,depth_km,temperature_nd,
+                                       E->data.Ttop + E->data.ref_temperature*tref_nd,NAN);
+                    viscosity = steinberger_viscosity_mode_nd(E->viscosity.RHEOL,depth_km,
+                        tref_nd,temperature_nd,E->data.Ttop,E->data.ref_temperature,
+                        E->data.ref_viscosity,E->viscosity.cold_scale,E->viscosity.TDEPV,
+                        E->viscosity.rheol7_layer_factors,E->viscosity.rheol7_poly_a,
+                        E->viscosity.rheol7_poly_b,E->viscosity.rheol7_poly_c);
                     if(!isfinite(viscosity) || viscosity <= 0. || viscosity > FLT_MAX ||
                        (float)viscosity == 0.0f)
                         rheol7_failure(E,"invalid temperature or viscosity outside float range",
-                                       m,i,jj,depth_km,temperature_nd,tref_K,viscosity);
+                                       m,i,jj,depth_km,temperature_nd,
+                                       E->data.Ttop + E->data.ref_temperature*tref_nd,viscosity);
                     EEta[m][(i-1)*vpts+jj] = viscosity;
                 }
         break;
@@ -900,6 +893,61 @@ void visc_from_T(E,EEta,propogate)
 
 
 
+/* Fixed-geometry caps shared by the legacy rheol=3 and Vis7. The signed
+ * distance is in units of 1000 km. Return an upper bound, never a floor.
+ * Preserve the historical single-precision offsets and angular constant. */
+static float trench_viscosity_cap(float r, float flag)
+{
+    float d1,d2,cap=FLT_MAX;
+    if(r<0.97) return cap;
+    d1=-flag*1000.0/6371.0+0.03f/2.0;
+    d2=-flag*1000.0/6371.0-2.5*(1.0-r);
+    if(fabs(d1)<=0.03f && d2<=0.0)
+        cap=1.0+99.0*(1.0-cos(fabs(d1)/0.03f*3.1415926/2.0));
+    if(fabs(d2)<=2*0.015f) {
+        float tilted=1.0+99.0*(1.0-cos(pow(fabs(d2)/(2*0.015f),3.0)*3.1415926/2.0));
+        if(tilted<cap) cap=tilted;
+    }
+    return cap;
+}
+
+/* Full-sphere action 2 supplies the time-dependent trench geometry. Use
+ * the same +x,+y,+r corner as the regular case-3 node traversal, once per
+ * element. Do not visit a partition's first cell twice at its low edges. */
+static void vis7_trench_weakening(struct All_variables *E, float **eta)
+{
+    const int nx=E->lmesh.elx, ny=E->lmesh.ely, nz=E->lmesh.elz;
+    const int vpts=vpoints[E->mesh.nsd];
+    int m,x,y,z,g;
+    if(!E->control.lith_age || !E->control.lith_age_time) return;
+    if(!E->flag_depth2) {
+        myerror(E,"Vis7 requires loaded time-dependent trench distances");
+        return;
+    }
+    for(m=1;m<=E->sphere.caps_per_proc;m++)
+        for(y=1;y<=ny;y++) for(x=1;x<=nx;x++) {
+            int nodeg=E->lmesh.nxs+x+(E->lmesh.nys+y-1)*E->mesh.nox;
+            float flag=E->flag_depth2[nodeg];
+            if(!isfinite(flag)) {
+                myerror(E,"Nonfinite Vis7 trench distance");
+                return;
+            }
+            for(z=nz;z>0;z--) {
+                int el=((y-1)*nx+x-1)*nz+z;
+                float r=E->sx[m][3][E->ien[m][el].node[7]];
+                float cap;
+                if(r<0.97) break;
+                cap=trench_viscosity_cap(r,flag);
+                if(cap==FLT_MAX) continue;
+                for(g=1;g<=vpts;g++) {
+                    float *v=&eta[m][(el-1)*vpts+g];
+                    if(*v>cap) *v=cap;
+                }
+            }
+        }
+}
+
+
 void visc_from_PB(E,EEta,propogate)
 	struct All_variables *E;
      float **EEta;
@@ -930,6 +978,10 @@ void visc_from_PB(E,EEta,propogate)
     imark = 0;
 
     switch (E->viscosity.RHEOL)   {
+    case 7:
+        vis7_trench_weakening(E,EEta);
+        break;
+
     case 1:			/* eta = N_0 exp( E * (T_0 - T))  */
         for(m=1;m<=E->sphere.caps_per_proc;m++)
             for(i=1;i<=nel;i++)   {
@@ -1086,31 +1138,11 @@ void visc_from_PB(E,EEta,propogate)
                     j = 0;
 
                     for(jj=1;jj<=vpts;jj++) {
-			temp1 = 100.0;
-                        temp2 = 1.0;
+                        temp3 = trench_viscosity_cap(r,E->flag_depth2[nodeg]);
+                        if(EEta[m][(i-1)*vpts+jj] > temp3)
+                            EEta[m][(i-1)*vpts+jj] = temp3;
 
-                        tempa = E->viscosity.N0[l-1];
-                        viscE = E->viscosity.E[l-1];
-                        viscT = E->viscosity.T[l-1];
-
-                        dist_max=0.03;
-                        dist1 = -E->flag_depth2[nodeg]*1000.0/6371.0+dist_max/2.0;
-                        dist2 = -E->flag_depth2[nodeg]*1000.0/6371.0-2.5*(1.0-r);
-                        if(r>=0.97 && fabs(dist1)<=dist_max && dist2<=0) {
-                            temp3 = temp2+(1.0-cos(fabs(dist1)/dist_max*3.1415926/2.0))*(temp1-temp2);
-                            if(EEta[m][ (i-1)*vpts + jj ]>temp3)
-                                EEta[m][ (i-1)*vpts + jj ] = temp3;
-                        }
-
-			//dist_max=0.01+(1.0-r)*2.0;
-                        dist_max=0.015;
-			if(r>=0.97 && fabs(dist2)<=2*dist_max) {
-                            temp3 = temp2+(1.0-cos(pow(fabs(dist2)/(2*dist_max),3.0)*3.1415926/2.0))*(temp1-temp2);
-                            if(EEta[m][ (i-1)*vpts + jj ]>temp3)
-                                EEta[m][ (i-1)*vpts + jj ] = temp3;
-                        }
-
-		       /* add a weak boundary surrounding the box */
+                       /* add a weak boundary surrounding the box */
                         /*temp1 = E->viscosity.N0[l-1];
 			if(l<3) 
                             temp = 0.01;
@@ -2824,57 +2856,103 @@ void weak_plate_boundary_from_velocities_v2(E,EEta)
 }
 
 
-void viscosity_filter(E,EEta)
-    struct All_variables *E;
-    float **EEta;
+/* Extra shallow viscosity filter. The two full-depth nodal transfers are
+ * unchanged. This stencil reads one immutable snapshot, including face
+ * neighbours across MPI partitions. Faces are x-/+, y-/+, z-/+ (z radial).
+ * Only a physical boundary repeats the local value. */
+static void viscosity_faces(struct All_variables *E, int m, const float *src,
+                            float *face[7], float *send)
 {
-    int m,i,j,k,l,p,q,t,jj,node,nodeg,el,bd_i,bd_j,bd_k,n11,n12,n21,n22,n13,n31;
-    int elx,ely,elx1,ely1,elz1,lev,flag;
-    float v_grd11,v_grd12,v_grd21,v_grd22,age;
-    float theta,phi,r,tempa,temp,temp1,temp2;
-    float find_age_in_MY();
+    const int nx=E->lmesh.elx, ny=E->lmesh.ely, nz=E->lmesh.elz;
+    const int lev=E->mesh.levmax, cap=E->sphere.capid[m]-1;
+    const int lx=E->parallel.me_loc[1], ly=E->parallel.me_loc[2];
+    const int n[7]={0,ny*nz,ny*nz,nx*nz,nx*nz,nx*ny,nx*ny};
+    const int tag=17641;
+    int f,k=0,pass=0,peer[7],turn[7]={0},q,g;
+    MPI_Request req[12];
 
-    const int vpts = vpoints[E->mesh.nsd];
-    const int dims=E->mesh.nsd;
-    const int nel=E->lmesh.nel;
+    /* Full_parallel_related.c numbers the four horizontal passes first.
+     * Tangential indices increase together. At a polar x/y join, rotate
+     * each ring of four Gauss points to the receiving cap's coordinates. */
+    if(E->sphere.caps==12) {
+        for(f=1;f<=4;f++) peer[f]=E->parallel.PROCESSOR[lev][m].pass[f];
+        for(f=5;f<=6;f++)
+            peer[f]=E->parallel.NUM_PASSz[lev].bound[f] ?
+                E->parallel.PROCESSORz[lev].pass[++pass] : MPI_PROC_NULL;
+        if(cap%3==0 && lx==0) turn[1]=3;
+        if(cap%3==2 && lx==E->parallel.nprocx-1) turn[2]=3;
+        if(cap%3==0 && ly==0) turn[3]=1;
+        if(cap%3==2 && ly==E->parallel.nprocy-1) turn[4]=1;
+    } else {
+        /* Regional passes omit physical faces. */
+        for(f=1;f<=6;f++)
+            peer[f]=E->parallel.NUM_PASS[lev][m].bound[f] ?
+                E->parallel.PROCESSOR[lev][m].pass[++pass] : MPI_PROC_NULL;
+    }
 
-    elx=E->mesh.elx;
-    ely=E->mesh.ely;
-    elx1=E->lmesh.elx;
-    ely1=E->lmesh.ely;
-    elz1=E->lmesh.elz;
-
-    for(m=1;m<=E->sphere.caps_per_proc;m++)
-      for(k=1;k<=ely1;k++)
-        for(j=1;j<=elx1;j++)    
-          for(i=1;i<=elz1;i++) {
-              el = i + (j-1)*elz1 + (k-1)*elz1*elx1;
-              n11=el-1; n12=el+1;  /* 3D smoothing */
-              /* n11=el; n12=el; */	     /* 2D smoothing */
-              n21=el-elz1; n22=el+elz1; 
-              n13=el-elz1*elx1; n31=el+elz1*elx1;
-
-              if(i<2)		n11 = el;
-              if(i>elz1-1)	n12 = el;
-              if(j<2)		n21 = el;
-              if(j>elx1-1)	n22 = el;
-              if(k<2)		n13 = el;
-              if(k>ely1-1)	n31 = el;
-
-              for(jj=1;jj<=vpts;jj++) {
-                 temp1 = (EEta[m][(n11-1)*vpts+jj] + EEta[m][(n12-1)*vpts+jj]
-		       +  EEta[m][(n21-1)*vpts+jj] + EEta[m][(n22-1)*vpts+jj]
-		       +  EEta[m][(n13-1)*vpts+jj] + EEta[m][(n31-1)*vpts+jj])/6.0;
-
-		 /* EEta[m][(el-1)*vpts+jj] = EEta[m][(el-1)*vpts+jj]*(1.0-temp2) + temp1*1/10.0;*/  /* Arithmetic mean*/
-		 if(E->sx[m][3][n11]>0.93565)
-		     EEta[m][(el-1)*vpts+jj] = pow((temp1*EEta[m][(el-1)*vpts+jj]),0.5);	/* Geometric mean */
-               }
-             } /* end of i */
-
-  return;
+    for(f=1;f<=6;f++) {
+        if(peer[f]==MPI_PROC_NULL) continue;
+        /* Face order: z outside tangent on sides, y outside x on ends. */
+        for(q=0;q<n[f];q++) {
+            int e;
+            if(f<=2) e=((q%ny)*nx+(f==1?0:nx-1))*nz+q/ny;
+            else if(f<=4) e=((f==3?0:ny-1)*nx+q%nx)*nz+q/nx;
+            else e=q*nz+(f==5?0:nz-1);
+            memcpy(send+8*q,src+8*e,8*sizeof(float));
+        }
+        /* Each face peer is distinct in the full and regional topologies. */
+        MPI_Irecv(face[f],8*n[f],MPI_FLOAT,peer[f],tag,E->parallel.world,&req[k++]);
+        MPI_Isend(send,8*n[f],MPI_FLOAT,peer[f],tag,E->parallel.world,&req[k++]);
+        send+=8*n[f];
+    }
+    if(k) MPI_Waitall(k,req,MPI_STATUSES_IGNORE);
+    for(f=1;f<=6;f++) {
+        if(peer[f]==MPI_PROC_NULL) face[f]=NULL;
+        else if(turn[f]) for(q=0;q<8*n[f];q+=4) {
+            float ring[4];
+            memcpy(ring,face[f]+q,sizeof(ring));
+            for(g=0;g<4;g++) face[f][q+g]=ring[(g+turn[f])%4];
+        }
+    }
 }
 
+void viscosity_filter(struct All_variables *E, float **EEta)
+{
+    const int nx=E->lmesh.elx, ny=E->lmesh.ely, nz=E->lmesh.elz;
+    const size_t cells=(size_t)nx*ny*nz, faces=2*((size_t)nx*ny+(size_t)nx*nz+(size_t)ny*nz);
+    float *src=malloc(8*(cells+2*faces)*sizeof(float));
+    int m,x,y,z,g;
+    if(!src) {myerror(E,"Unable to allocate viscosity stencil"); return;}
+    for(m=1;m<=E->sphere.caps_per_proc;m++) {
+        float *face[7];
+        memcpy(src,EEta[m]+1,8*cells*sizeof(float));
+        face[1]=src+8*cells;
+        face[2]=face[1]+8*ny*nz;
+        face[3]=face[2]+8*ny*nz;
+        face[4]=face[3]+8*nx*nz;
+        face[5]=face[4]+8*nx*nz;
+        face[6]=face[5]+8*nx*ny;
+        viscosity_faces(E,m,src,face,src+8*(cells+faces));
+        for(y=0;y<ny;y++) for(x=0;x<nx;x++) for(z=0;z<nz;z++) {
+            const int e=(y*nx+x)*nz+z, el=e+1;
+            const int bottom=E->ien[m][el].node[1], top=E->ien[m][el].node[5];
+            const float *v=src+8*e,*left,*right,*front,*back,*below,*above;
+            /* sx is indexed by node, never by an adjacent element ID. */
+            if(0.5*(E->sx[m][3][bottom]+E->sx[m][3][top])<=0.93565) continue;
+            left =x>0    ? v-8*nz    : (face[1]?face[1]+8*(z*ny+y):v);
+            right=x+1<nx ? v+8*nz    : (face[2]?face[2]+8*(z*ny+y):v);
+            front=y>0    ? v-8*nx*nz : (face[3]?face[3]+8*(z*nx+x):v);
+            back =y+1<ny ? v+8*nx*nz : (face[4]?face[4]+8*(z*nx+x):v);
+            below=z>0    ? v-8       : (face[5]?face[5]+8*(y*nx+x):v);
+            above=z+1<nz ? v+8       : (face[6]?face[6]+8*(y*nx+x):v);
+            for(g=0;g<8;g++) {
+                double mean=((double)below[g]+above[g]+left[g]+right[g]+front[g]+back[g])/6.;
+                EEta[m][8*e+1+g]=(float)sqrt(v[g]*mean);
+            }
+        }
+    }
+    free(src);
+}
 
 
 static void record_tracer_visc(E,oldEEta)

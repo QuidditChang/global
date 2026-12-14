@@ -99,7 +99,8 @@ static void fingerprint(struct All_variables *E,char out[65],int legacy_coverage
  /* The new baseline 7 is different physics from historical M2-A 7. A model
   * tag and active coefficients prevent silent cross-version/profile restart. */
  if(steinberger_is_family(E->viscosity.RHEOL)) {
-  const char method[]="rheol_family_v1";
+  /* Accepted velocities and viscosity depend on the trench and filter rules. */
+  const char method[]="rheol_family_v2_nd_trench7_filter410";
   pices_sha_add(&s,method,sizeof(method));
   if(E->viscosity.RHEOL==71)
    pices_sha_add(&s,E->viscosity.rheol7_layer_factors,sizeof(E->viscosity.rheol7_layer_factors));

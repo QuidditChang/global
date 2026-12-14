@@ -18,10 +18,9 @@ contain exactly four finite numbers. Mode 71 requires positive multipliers;
 mode 72 additionally checks both endpoints and any interior quadratic minimum
 to require `f(z)>0` on the whole segment. Inactive vectors are ignored.
 
-With `TDEPV=on`, each mode
-multiplies nuref by exp(s*Az*(1/T_K-1/Tref_K)), where s=cold_scale (default0.5) on the cold
-side and 1 on the hot side. Actual nodal temperature is interpolated to the
-same quadrature point as Tref; conversion to Kelvin uses Ttop and ref_temperature. Existing rheol options retain their behavior.
+The solver interpolates the nondimensional temperatures to the same
+quadrature point. It evaluates both the reference and the anomaly with
+the configured temperature interval and absolute zero offset.
 The paired runs-cmbhf_EBA/cmbhf_EBA.cfg selects 72 to preserve its historical
 M2-A physics. The new `cmbhf_EBA_Q0_30_Vis7_scold1.0_LLSVPsV0.04_B24_0.5_PICES_1.8Ga_pPv`
 experiment selects baseline 7, TDEPV=on and cold_scale=1.0.
@@ -29,8 +28,17 @@ experiment selects baseline 7, TDEPV=on and cold_scale=1.0.
 The base viscosity is evaluated at viscosity quadrature points using interpolated
 radius and the existing reference-state temperature:
 
-    Tref_K = Ttop + ref_temperature * Tref_nd
-    nuref = (1e21 Pa s / refvisc) * f(z) * exp(Araw(z)/Tref_K + B(z) - C)
+    DeltaT = ref_temperature = Tbottom - Ttop
+    T0_nd = Ttop / DeltaT
+    A_nd = Araw(z) / DeltaT
+    nuref = (1e21 Pa s / refvisc) * f(z) * exp(A_nd/(Tref_nd + T0_nd) + B(z) - C)
+    TDEPV off: eta = nuref
+    TDEPV on:  eta = nuref * exp(s*A_nd*(1/(T_nd + T0_nd) - 1/(Tref_nd + T0_nd)))
+
+The multiplier s is cold_scale (default 0.5) below Tref and 1 otherwise.
+Both denominators include T0_nd even when T_nd is zero at the surface.
+These expressions preserve the Kelvin law and the fitted activation scale.
+Kelvin helpers remain available for the archived profiles and diagnostics.
 
 `nuref` denotes dimensionless dynamic viscosity eta/refvisc, not kinematic
 viscosity eta/rho. No instantaneous temperature, visc0 multiplier, viscE/viscT,
@@ -38,8 +46,8 @@ activation-volume or strain-rate law is introduced in this base calculation.
 Az equals Araw from the accepted Figure1 fits, excluding the B/C normalization
 offsets. Cold scaling affects only the anomaly exponent and leaves nuref unchanged.
 The solver clips rheology-input nodal temperatures to the configured bounds
-before interpolation (see below); the Kelvin kernel requires positive absolute
-temperature and uses no empirical viscT offset. Nonfinite or nonrepresentable float viscosities fail
+before interpolation (see below). The offset comes from the temperature scale.
+The kernel requires positive absolute temperatures. Nonfinite or nonrepresentable float viscosities fail
 explicitly; the usual physical min/max caps are applied downstream.
 
 ## Frozen stages in lib/Steinberger_nuref.h
@@ -93,7 +101,7 @@ rheol7_poly_c = 4.799095524666932,0.0,0.0,0.09721318357053432
 
 For a mode-72 identity correction use a=1,1,1,1 and b=c=0,0,0,0.
 Mode 71 with all factors equal to one and mode 72 with identity coefficients
-reproduce mode 7, including its shared temperature response.
+reproduce the temperature law of mode 7. Only mode 7 adds trench weakening.
 
 ## Migration and restart identity (2026-11-18)
 
@@ -106,8 +114,11 @@ explicitly migrated to 72; their names and other settings are retained. The
 changed templates in `RHEOL_FAMILY_MIGRATED_CONFIGS.txt`.
 
 PICES recognizes all three modes as coupled, rebuildable Newtonian rheologies.
-Its checkpoint fingerprint now includes `rheol_family_v1` and the coefficients
-active in 71 or 72. Changes to the model or coefficients are rejected on restart.
+The original checkpoint fingerprint included `rheol_family_v1` and the coefficients
+active in 71 or 72. As of 2026-12-14, the fingerprint uses
+`rheol_family_v2_nd_trench7_filter410` for these modes. Rebuild and start
+fresh because accepted velocities and viscosity depend on the filtering and
+weakening rules. Changes to the model or active coefficients are rejected on restart.
 Historical checkpoints are not automatically migrated by changing their cfg to
 72; use their original build or a separately audited checkpoint migration.
 The new Vis7 LSF is a fresh experiment and checks the installed binary marker
@@ -124,15 +135,41 @@ can therefore interpolate its temperature jump. The hardcoded viscosity-factor
 jump is not smoothed by this kernel. Exact one-sided thermal evaluation at
 quadrature points would be a separate reference-state interpolation change.
 
-The normal get_system_viscosity pipeline still applies any enabled composition,
-strain-rate, plasticity, channel corrections and min/max limits afterward.
-visc_from_PB currently has no case7, hence its legacy case3 weakening does not
-execute for this option. For a pure reference-profile comparison keep CDEPV,
-SDEPV,PDEPV and low-viscosity channel/wedge off; inspect limits/smoothing too.
+## Trench weakening and shallow smoothing (2026-12-14)
+
+After the temperature, composition, pPv, strain and plasticity stages,
+`visc_from_PB` applies the fixed case-3 geometry to mode 7 when both
+`lith_age` and `lith_age_time` are enabled. It reads the existing signed
+distance grid (`flag_depth2`, in units of 1000 km). Empty files give
+distance 1 and no weakening. For a reference-profile test use no trenches.
+The plate-boundary operation uses each element's +x,+y,+r corner once
+so that a new MPI partition does not add extra visits at its lower edges.
+
+For r >= 0.97, let d = -flag_depth2 * 1000 / 6371 and w = 0.03.
+The first band uses u = abs(d + w/2)/w where d - 2.5*(1-r) <= 0.
+The tilted band uses u = (abs(d - 2.5*(1-r))/w)^3. For each active
+band with u <= 1, cap the eight Gauss values at 1 + 99*(1-cos(pi*u/2)).
+The smaller cap wins. The slope is fixed and the caps only lower viscosity.
+Channel, wedge and global min/max stages follow. Later smoothing can raise
+the viscosity above a local cap. Plasticity and viscous heating switches
+are independent of this change.
+
+Each of the two full-depth GP-to-node-to-GP transfers is followed by the
+shared extra filter. Only elements whose central radius exceeds 0.93565
+(about 410 km depth for Earth) receive the extra update. Each Gauss value
+becomes sqrt(old value * arithmetic mean of six old neighbours). Read all
+neighbours from one snapshot, including MPI face exchanges and rotations
+of Gauss indices across polar cap joins. Physical boundaries use the local
+value. A shallow cell may still sample a deeper neighbour. This depth test
+does not change temperature, phase functions or the reference profile.
 
 ## Validation
 
     python3 tests/test_rheol7_nuref.py /path/to/CitcomS/output
+    python3 tests/test_rheol7_temperature_clip.py
+    python3 tests/test_vis7_trench.py
+    python3 tests/test_viscosity_filter_mpi.py
+    python3 tests/test_rheol7_checkpoint.py
 
 Compiles the actual production header with warnings-as-errors, compares mode 72
 with the 65-node historical M2-A profile, and exercises baseline/identity/custom
@@ -168,7 +205,8 @@ the Python component before using the new cfg/lsf; jobs are not auto-submitted.
 ## Runtime binding and failure diagnostics
 
 Both input paths validate cold_scale and print the selected rheol, TDEPV,
-cold_scale, hot_scale, `rheol_family_v1` and the active coefficients at startup.
+cold_scale, hot_scale, the family capability marker `rheol_family_v1`,
+`temperature=nd filter410=mpi_center_v2` and the active coefficients at startup.
 The property bridge also records cold_scale in its normal
 parameter output. This fixes an omitted Pyre-to-C assignment that left the
 malloc-allocated cold_scale field uninitialized.
@@ -183,11 +221,10 @@ rheol3 and the last cluster-tested implementation. E->T and Tref are unchanged.
 The dimensional mapping remains cfg-driven:
 T_K = Ttop + (Tbottom-Ttop)*T_nd. The bounds therefore map to 300 and 3700 K
 for the current experiments, but those Kelvin values are not hardcoded.
-Nonfinite temperatures still fail validation. This protects rheology from finite
+Nonfinite actual temperatures fail validation with TDEPV enabled. This protects rheology from finite
 thermal overshoots; it does not fix overshoots in the evolved temperature field.
 Invalid or unrepresentable raw viscosity
-still fails before these limits; the kernel's fit and temperature formula are
-unchanged.
+still fails before these limits. The physical fit is unchanged.
 
 Rheol7 failures report rank, step, local cap/element/Gauss point, depth, rheology-input
 and reference temperature, Az, cold_scale, nuref, raw viscosity and its natural
@@ -198,17 +235,17 @@ remain waiting for the failing rank. Other rheologies retain their error paths.
 Failures additionally carry the marker `rheol7_clip_diag_v1`, temperature scales,
 boundary types/values and the effective [0,1] clip bounds. Each node reports its
 original and clipped temperature plus
-the Gauss interpolation weight. A nonfinite interpolated rheology temperature
-is identified before calling the viscosity kernel. Finite out-of-range inputs
-are clipped; nonfinite inputs remain nonfinite and abort.
+the Gauss interpolation weight. With TDEPV enabled, a nonfinite interpolated
+rheology temperature is identified before calling the viscosity kernel.
+Finite out-of-range inputs are clipped.
 
 Run `python3 tests/test_rheol7_runtime.py` for the production bridge and diagnostic
 helpers with mocked Python property APIs and real two-process MPI abort tests.
 This does not replace a build and end-to-end run with the cluster's Python2/Pyre.
 
-Temperature scaling is already cfg-driven: DeltaT=Tbottom-Ttop and the offset
-is Ttop/DeltaT. The solver uses T_K=Ttop+DeltaT*T_nd for both actual and reference
-temperatures; 300, 3400 and 0.0882353 are not production rheol7 constants.
+The same offset Ttop/DeltaT applies to T_nd and Tref_nd. Only diagnostics
+convert these values back to Kelvin. The solver obtains both scales from
+the cfg.
 refvisc, cold_scale and radius likewise come from solver inputs. The 1e21 Pa s
 factor in nuref is the dimensional calibration of the fitted profile, divided by
 the configurable refvisc; replacing that calibration with refvisc would change

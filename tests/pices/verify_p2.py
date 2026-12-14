@@ -13,9 +13,10 @@ def config(p):
             k,v=map(str.strip,line.split('=',1));require(k not in out,'duplicate cfg key');out[k]=v
     return out
 def fields(s):return dict(re.findall(r'(\w+)=([^\s]+)',s))
-def checkpoint(path):
+def checkpoint(path, *, coupled_ta=False):
     meta=json.loads(Path(str(path)+'.pices.json').read_text());b=path.read_bytes();state=Path(str(path)+'.pices.state')
-    require(meta['magic']=='CITCOMS_EBA_PICES' and meta['schema'] in (1,2,3,4) and meta['phase']=='accepted','checkpoint schema')
+    schemas=(4,5) if coupled_ta else (1,2,3,4)
+    require(meta['magic']=='CITCOMS_EBA_PICES' and meta['schema'] in schemas and meta['phase']=='accepted','checkpoint schema')
     require(meta['checkpoint_sha256']==sha(path) and meta['accepted_velocity_sha256']==sha(state),'checkpoint checksum')
     nx,ny,nz=meta['local_mesh'];nn=nx*ny*nz;ne=(nx-1)*(ny-1)*(nz-1);neq=nn*3
     h=struct.unpack_from('=8i3f',b);require(list(h[:3])==[nx,ny,nz] and list(h[3:6])==meta['decomposition'] and h[6]==1,'binary mesh')
@@ -48,9 +49,17 @@ def checkpoint(path):
         require(count in (0,((nx-1)*meta['decomposition'][0]+1)*((ny-1)*meta['decomposition'][1]+1)),'history shape')
         state_bytes+=8+4*count
         require(all(math.isfinite(x[0]) for x in struct.iter_unpack('=f',raw[state_bytes-count*4:state_bytes])),'finite history')
-    if meta['schema']==4:
-        raw=state.read_bytes();eta=raw[state_bytes:];state_bytes+=(8*ne+nn)*4
+    if meta['schema'] in (4,5):
+        raw=state.read_bytes();end=state_bytes+(8*ne+nn)*4
+        eta=raw[state_bytes:end];state_bytes=end
         require(all(math.isfinite(x[0]) and x[0]>0 for x in struct.iter_unpack('=f',eta)),'accepted viscosity')
+    if meta['schema']==5:
+        # P8c saves three accepted TB arrays followed by the signed trench grid.
+        nxy=((nx-1)*meta['decomposition'][0]+1)*((ny-1)*meta['decomposition'][1]+1)
+        boundary=raw[state_bytes:state_bytes+3*nn*4];state_bytes+=3*nn*4
+        trench=raw[state_bytes:];state_bytes+=nxy*4
+        require(all(math.isfinite(x[0]) for x in struct.iter_unpack('=f',boundary)),'accepted TA boundary')
+        require(all(abs(x[0])<=1 for x in struct.iter_unpack('=f',trench)),'accepted trench distances')
     require(state.stat().st_size==state_bytes,'state companion size')
     if meta['schema']>=2:
         raw=state.read_bytes();require(struct.unpack_from('=i',raw,nn*3*4)[0]==int(meta['step']>0),'CBF validity')

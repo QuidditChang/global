@@ -17,6 +17,27 @@ source = r'''
 #include <stdio.h>
 #include "Steinberger_nuref.h"
 static int close_to(double a,double b) {return fabs(a/b-1.)<2.e-13;}
+/* Compare the production dimensionless kernel to the original Kelvin
+ * expression independently of the compatibility wrappers. */
+static void check_scales(int mode,double z,double f,const double *q,
+                         const double *a,const double *b,const double *c) {
+ const double scales[][2]={{300.,3400.},{273.15,3127.},{400.,4000.}};
+ const double temps[]={0.,.3,.5,.8,1.},cold[]={0.,.25,.5,1.};
+ const double eta0=2.4e21,Az=steinberger_Az(z);
+ for(int i=0;i<3;i++) {
+  double top=scales[i][0],delta=scales[i][1],r=top+delta*.5;
+  double ref=(1.e21/eta0)*f*exp(Az/r-(z>=660.?7.466790490109812:0.)-13.163586986394256);
+  assert(close_to(steinberger_viscosity_mode_nd(mode,z,.5,NAN,top,delta,
+                   eta0,NAN,0,q,a,b,c),ref));
+  for(int j=0;j<5;j++) for(int k=0;k<4;k++) {
+   double t=top+delta*temps[j],side=t<r?cold[k]:1.;
+   double expected=ref*exp(side*Az*(1./t-1./r));
+   double actual=steinberger_viscosity_mode_nd(mode,z,.5,temps[j],top,delta,
+                                               eta0,cold[k],1,q,a,b,c);
+   assert(close_to(actual,expected));
+  }
+ }
+}
 static void contracts(void) {
  double q[4],a[4],b[4],c[4];
  const int modes[3]={7,71,72};
@@ -50,6 +71,7 @@ static void contracts(void) {
   assert(close_to(steinberger_factor(72,z,q,a,b,c),expected));
   for(i=0;i<3;i++) {
    double f=i==0?1.:(i==1?2.+layer:expected);
+   check_scales(modes[i],z,f,q,a,b,c);
    double ref=steinberger_nuref_mode(modes[i],z,2000.,1.e21,q,a,b,c);
    assert(close_to(ref,steinberger_nuref(z,2000.,1.e21)*f));
    assert(close_to(2.*steinberger_nuref_mode(modes[i],z,2000.,2.e21,q,a,b,c),ref));
@@ -77,6 +99,15 @@ static void contracts(void) {
   assert(steinberger_nuref_mode(modes[i],NAN,r,e,q,a,b,c)<0.);
   assert(steinberger_nuref_mode(modes[i],z,0.,e,q,a,b,c)<0.);
   assert(steinberger_nuref_mode(modes[i],z,r,0.,q,a,b,c)<0.);
+  for(int tdep=0;tdep<=1;tdep++) {
+   const double bad_delta[]={0.,-1.,NAN,INFINITY};
+   for(int k=0;k<4;k++)
+    assert(steinberger_viscosity_mode_nd(modes[i],z,.5,.4,300.,bad_delta[k],
+                                         e,1.,tdep,q,a,b,c)<0.);
+   assert(steinberger_viscosity_mode_nd(modes[i],z,.5,.4,NAN,3400.,e,1.,tdep,q,a,b,c)<0.);
+   assert(steinberger_viscosity_mode_nd(modes[i],z,-.1,.4,300.,3000.,e,1.,tdep,q,a,b,c)<0.);
+  }
+  assert(steinberger_viscosity_mode_nd(modes[i],z,.5,-.1,300.,3000.,e,1.,1,q,a,b,c)<0.);
  }
  /* Whole-interval positivity: endpoints alone are insufficient. */
  steinberger_defaults(q,a,b,c);
@@ -120,3 +151,5 @@ print(f'PASS: mode72 archived65 maximum relative error {error:.3e}; '
       f'mode7 baseline oracle error {base_error:.3e}; mode71 identity.')
 print('PASS: all-mode thermal response/refvisc scaling; custom factors; '
       'deeper-side boundaries; whole-interval positivity; invalid inputs.')
+print('PASS: dimensionless vs independent Kelvin formula, relative error < 2e-13 '
+      'for 3 modes, 10 depths, 3 scales, 5 temperatures, 4 cold factors and TDEPV off.')

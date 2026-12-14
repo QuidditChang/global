@@ -1,7 +1,8 @@
 /* Figure 1 + EBA Tref reference family: 7 baseline, 71 layer factors,
  * 72 layer polynomials (the historical M2-A coefficients by default).
  * Provenance and conventions: ../doc/rheol7_nuref.md.
- * Dimensional inputs: depth in km, reference temperature in K, eta0 in Pa s.
+ * Depth in km, eta0 in Pa s. The solver supplies dimensionless temperatures
+ * and scales in K. The compatibility helpers accept absolute temperatures in K.
  * Returns eta_ref/eta0 (dynamic viscosity ratio, NOT eta/rho).
  * Temperature correction uses Az, with a configurable cold-side multiplier.
  */
@@ -102,45 +103,58 @@ static inline double steinberger_Az(double depth)
     return 12.*(tm[0]+x*(tm[1]+x*tm[2]));
 }
 
+/* T* and Tref* use the same origin Ttop and scale DeltaT as the solver.
+ * Both inverse temperatures require the absolute offset T0* = Ttop/DeltaT.
+ * Cold scaling affects only the anomaly exponent, never nuref itself. */
+static inline double steinberger_viscosity_mode_nd(int rheol, double depth,
+    double tref_nd, double temperature_nd, double Ttop_K, double deltaT_K,
+    double eta0, double cold_scale, int tdep, const double *q,
+    const double *a, const double *b, const double *c)
+{
+    double T0_nd, Az_nd, ref_abs_nd, temp_abs_nd, exponent, f, reference, side_scale, value;
+    if (!isfinite(depth) || !isfinite(eta0) || !isfinite(deltaT_K) ||
+        depth < -1.e-5 || depth > 2891.+1.e-5 || deltaT_K <= 0. || eta0 <= 0.)
+        return -1.;
+    T0_nd = Ttop_K/deltaT_K;
+    ref_abs_nd = tref_nd + T0_nd;
+    if(!isfinite(ref_abs_nd) || ref_abs_nd <= 0.) return -1.;
+    /* Roundoff tolerance at physical endpoints only. */
+    if(depth < 0.) depth = 0.;
+    if(depth > 2891.) depth = 2891.;
+    Az_nd = steinberger_Az(depth)/deltaT_K;
+    exponent = Az_nd/ref_abs_nd;
+    if(depth >= 660.) exponent -= 7.466790490109812;
+    exponent -= 13.163586986394256;
+    f = steinberger_factor(rheol,depth,q,a,b,c);
+    if(f <= 0.) return -1.;
+    reference = (1.e21/eta0)*f*exp(exponent);
+    if(!isfinite(reference) || reference <= 0.) return -1.;
+    if(!tdep) return reference;
+    if(!isfinite(cold_scale) || cold_scale < 0.) return -1.;
+    temp_abs_nd = temperature_nd + T0_nd;
+    if(!isfinite(temp_abs_nd) || temp_abs_nd <= 0.) return -1.;
+    side_scale = temperature_nd < tref_nd ? cold_scale : 1.;
+    value = reference * exp(side_scale * Az_nd * (1./temp_abs_nd - 1./ref_abs_nd));
+    return isfinite(value) && value > 0. ? value : -1.;
+}
+
+/* Absolute Kelvin inputs correspond to a zero origin and a 1 K scale. */
 static inline double steinberger_nuref_mode(int rheol, double depth, double tref_K,
                                            double eta0, const double *q,
                                            const double *a, const double *b,
                                            const double *c)
 {
-    double value, exponent, f;
-    if (!isfinite(depth) || !isfinite(tref_K) || !isfinite(eta0) ||
-        depth < -1.e-5 || depth > 2891.+1.e-5 || tref_K <= 0. || eta0 <= 0.)
-        return -1.;
-    /* Roundoff tolerance at physical endpoints only. */
-    if(depth < 0.) depth = 0.;
-    if(depth > 2891.) depth = 2891.;
-    exponent = steinberger_Az(depth)/tref_K;
-    if(depth >= 660.) exponent -= 7.466790490109812;
-    exponent -= 13.163586986394256;
-    f = steinberger_factor(rheol,depth,q,a,b,c);
-    if(f <= 0.) return -1.;
-    value = (1.e21/eta0)*f*exp(exponent);
-    return isfinite(value) && value > 0. ? value : -1.;
+    return steinberger_viscosity_mode_nd(rheol,depth,tref_K,0.,0.,1.,eta0,1.,0,q,a,b,c);
 }
-/* Exact Kelvin form of rheol=3 reference-relative Arrhenius structure.
- * Cold scaling affects only the anomaly exponent, never nuref itself. */
+
 static inline double steinberger_viscosity_mode(int rheol, double depth, double tref_K,
                                                double temperature_K, double eta0,
                                                double cold_scale, const double *q,
                                                const double *a, const double *b,
                                                const double *c)
 {
-    double reference, side_scale, value;
-    if(!isfinite(cold_scale) || cold_scale < 0.) return -1.;
-    if(!isfinite(temperature_K) || temperature_K <= 0.) return -1.;
-    reference = steinberger_nuref_mode(rheol,depth,tref_K,eta0,q,a,b,c);
-    if(reference <= 0.) return -1.;
-    if(depth < 0.) depth = 0.;
-    if(depth > 2891.) depth = 2891.;
-    side_scale = temperature_K < tref_K ? cold_scale : 1.;
-    value = reference * exp(side_scale * steinberger_Az(depth)
-                           * (1./temperature_K - 1./tref_K));
-    return isfinite(value) && value > 0. ? value : -1.;
+    return steinberger_viscosity_mode_nd(rheol,depth,tref_K,temperature_K,0.,1.,
+                                         eta0,cold_scale,1,q,a,b,c);
 }
 
 /* Unqualified helpers now explicitly mean the rheol=7 physical baseline. */
