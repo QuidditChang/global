@@ -29,6 +29,7 @@
 #include <sys/types.h>
 #include "element_definitions.h"
 #include "global_defs.h"
+#include "w85_stokes.h"
 
 
 /*========================================================
@@ -737,15 +738,21 @@ void construct_stiffness_B_matrix(E)
   void rebuild_BI_on_boundary();
   int lev,m,j;
 
-  if (E->control.NMULTIGRID)
+  w85_st_push("stiffness");
+  if (E->control.NMULTIGRID) {
+    w85_st_push("stiffness_projection");
     project_viscosity(E);
+    w85_st_pop();
+  }
 
+  w85_st_push("stiffness_assembly");
   if (E->control.NMULTIGRID || E->control.NASSEMBLE) {
     construct_node_ks(E);
   }
   else {
     construct_elt_ks(E);
   }
+  w85_st_pop();
 
   /* Preserve the positive assembled inverse velocity diagonal before the
      multigrid boundary reconstruction mutates BI ghost entries.  The strict
@@ -758,14 +765,17 @@ void construct_stiffness_B_matrix(E)
   /* BPI requires the positive assembled Jacobi inverse built above.  The
      subsequent offside-node BI reconstruction can contain nonpositive ghost
      entries and is only for the velocity multigrid path. */
+  w85_st_push("stiffness_pressure_preconditioner");
   build_diagonal_of_Ahat(E);
   if(E->control.ala_radial_line_preconditioner)
     build_radial_line_Ahat_preconditioner(E);
+  w85_st_pop();
 
   if (E->control.NMULTIGRID || (E->control.NASSEMBLE && !E->control.CONJ_GRAD))
     rebuild_BI_on_boundary(E);
 
 
+  w85_st_pop();
   return;
 }
 

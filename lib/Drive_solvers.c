@@ -31,6 +31,8 @@
 #include <sys/types.h>
 #include "element_definitions.h"
 #include "global_defs.h"
+#define W85_STOKES_DRIVER
+#include "w85_stokes.h"
 #include "qvis_limiter.h"
 #include "pices.h"
 #include "pices_volume_audit.h"
@@ -91,24 +93,33 @@ void general_stokes_solver(struct All_variables *E)
   const int dims = E->mesh.nsd;
   const int addi_dof = additional_dof[dims];
 
+  w85_st_begin(E);
   //velocities_conform_bcs(E,E->U);
 
   if(E->pices.enabled && E->control.vbcs_file && E->monitor.solution_cycles>0) {
     void read_velocity_boundary_from_file(struct All_variables *);
+    w85_st_push("boundary_read");
     read_velocity_boundary_from_file(E);
+    w85_st_pop();
   }
   /* Boundary lifting and the Stokes matrix must use the same viscosity. */
   if(E->monitor.solution_cycles==0 || E->viscosity.update_allowed)
     get_system_viscosity(E,1,E->EVI[E->mesh.levmax],E->VI[E->mesh.levmax]);
+  w85_st_push("forces");
   assemble_forces(E,0);
+  w85_st_pop();
 
   if(E->monitor.solution_cycles==0 || E->viscosity.update_allowed) {
+    w85_st_push("boundary_apply");
     velocities_conform_bcs(E,E->U);
+    w85_st_pop();
     construct_stiffness_B_matrix(E);
   }
   else if(E->pices.enabled && E->control.vbcs_file) {
     /* Prescribed velocities can change even when viscosity is frozen. */
+    w85_st_push("boundary_apply");
     velocities_conform_bcs(E,E->U);
+    w85_st_pop();
   }
 
   solve_constrained_flow_iterative(E);
@@ -150,7 +161,9 @@ void general_stokes_solver(struct All_variables *E)
 	break;
       
       get_system_viscosity(E,0,E->EVI[E->mesh.levmax],E->VI[E->mesh.levmax]);
+      w85_st_push("boundary_apply");
       velocities_conform_bcs(E,E->U);
+      w85_st_pop();
       construct_stiffness_B_matrix(E);
       solve_constrained_flow_iterative(E);
       
@@ -165,16 +178,23 @@ void general_stokes_solver(struct All_variables *E)
 
   } /*end if SDEPV or PDEPV */
 
+  w85_st_push("mechanical_power");
   write_stokes_diagnostics(E);
+  w85_st_pop();
 
   /* remove the rigid rotation component from the velocity solution */
   if(E->sphere.caps == 12 && E->control.remove_rigid_rotation) {
+      w85_st_push("rotation");
       remove_rigid_rot(E);
+      w85_st_pop();
   }
 
   /* A thermal/transport acceptance is not yet a completed coupled step. */
+  w85_st_push("volume_commit");
   pices_volume_audit_commit(E);
   pices_composition_volume_commit(E);
+  w85_st_pop();
+  w85_st_end(E);
   return;
 }
 

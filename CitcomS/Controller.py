@@ -57,7 +57,12 @@ class Controller(Component):
 
     def initialize(self, app):
         self.solver = app.solver
+        import os, time
+        start = time.time() if os.environ.get("PICES_TIMING") == "1" else None
         self.solver.initialize(app)
+        initialized = time.time() - start if start is not None else 0.
+        self._m1_timing = _M1Timing(self.solver)
+        self._m1_timing.initialization = initialized
         return
 
 
@@ -65,11 +70,13 @@ class Controller(Component):
     def launch(self, app):
         '''Setup initial conditions.
         '''
-        # 0th step
+        # Step 0 or the restored checkpoint is separate from the march.
+        self._m1_timing.begin()
         self.solver.launch(app)
 
         # do io for 0th step
         self.save()
+        self._m1_timing.end(startup=True)
 
         ### XXX: if stokes: advection tracers and terminate
         return
@@ -85,6 +92,8 @@ class Controller(Component):
 
         while 1:
 
+            self._m1_timing.begin()
+
             # notify solver we are starting a new timestep
             self.startTimestep()
 
@@ -99,6 +108,7 @@ class Controller(Component):
 
             # do io
             self.save()
+            self._m1_timing.end()
 
             # are we done?
             if self.done:
@@ -253,3 +263,55 @@ class Controller(Component):
         profileMonitoringFrequency = pyre.inventory.int("profileMonitoringFrequency", default=100)
         checkpointFrequency = pyre.inventory.int("checkpointFrequency", default=100)
         monitoringFrequency_CBF = pyre.inventory.int("monitoringFrequency_CBF", default=-1)
+
+
+class _M1Timing(object):
+    """Python 2.6 compatible, rank-local wall times; no synchronization added."""
+    def __init__(self, solver):
+        import os
+        import time
+        self.solver = solver
+        self.enabled = os.environ.get("PICES_TIMING") == "1"
+        self.active = False
+        self.now = time.time
+        if not self.enabled:
+            return
+        import json
+        self.dumps = json.dumps
+        self.stream = open(os.path.join(os.environ["PICES_TIMING_DIR"],
+                           "python_rank_%04d.jsonl" % solver.communicator.rank), "w", 1048576)
+        for name in ("stableTimestep", "advectTemperature", "advectTracers", "solveVelocities",
+                     "save", "save_profiles", "save_q_CBF", "checkpoint"):
+            self.wrap(solver, name, name)
+        self.wrap(solver.inventory.visc, "updateMaterial", "material_update")
+        self.wrap(solver.inventory.bc, "updatePlateVelocity", "plate_velocity_update")
+
+    def wrap(self, obj, name, label):
+        original = getattr(obj, name)
+        def measured(*args, **kwargs):
+            if not self.active:
+                return original(*args, **kwargs)
+            start = self.now()
+            try:
+                return original(*args, **kwargs)
+            finally:
+                self.values[label] = self.values.get(label, 0.0) + (self.now() - start)
+        setattr(obj, name, measured)
+
+    def begin(self):
+        if self.enabled:
+            self.values = {}
+            self.start = self.now()
+            self.active = True
+
+    def end(self, startup=False):
+        if not self.enabled:
+            return
+        elapsed = self.now() - self.start
+        if startup:
+            elapsed += self.initialization
+            self.values["initialize"] = self.initialization
+        self.active = False
+        self.stream.write(self.dumps(dict(step=self.solver.step,
+            rank=self.solver.communicator.rank, total=elapsed, stages=self.values)) + "\n")
+        self.stream.flush()

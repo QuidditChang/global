@@ -50,6 +50,8 @@
 
 #include "phase_change.h"
 #include "parallel_related.h"
+#include "w85_phase.h"
+#include "w85_stokes.h"
 
 void calc_cbase_at_tp(float , float , float *);
 void rtp2xyz(float , float , float, float *);
@@ -206,7 +208,12 @@ void get_buoyancy(struct All_variables *E, double **buoy)
     }
 
     /* phase change buoyancy */
+    w85_st_push("phase_buoyancy_audit");
+    w85_buoy_begin(E,buoy);
+    w85_st_pop();
+    w85_st_push("phase_buoyancy");
     phase_change_apply(E, buoy);
+    w85_st_pop();
 
     /* convert density to buoyancy */
     for(m=1;m<=E->sphere.caps_per_proc;m++)
@@ -217,6 +224,9 @@ void get_buoyancy(struct All_variables *E, double **buoy)
              }
 
     remove_horiz_ave2(E,buoy);
+    w85_st_push("phase_buoyancy_audit");
+    w85_buoy_end(E,buoy);
+    w85_st_pop();
 
     return;
 }

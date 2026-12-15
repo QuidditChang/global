@@ -33,6 +33,7 @@
 #include <sys/types.h>
 #include "element_definitions.h"
 #include "global_defs.h"
+#include "w85_stokes.h"
 #include "pices.h"
 #include "pices_benchmark.h"
 #include <stdlib.h>
@@ -767,10 +768,12 @@ void solve_constrained_flow_iterative(E)
 
     /* Solve for velocity and pressure, correct for bc's */
 
+    w85_st_push("pressure_velocity");
     solve_Ahat_p_fhat(E,E->U,E->P,E->F,E->control.accuracy,&cycles);
 
     v_from_vector(E);
     p_to_nodes(E,E->P,E->NP,E->mesh.levmax);
+    w85_st_pop();
 
     return;
 }
@@ -1184,6 +1187,7 @@ static float solve_Ahat_p_fhat_CG(struct All_variables *E,
     int  solve_del2_u();
     void parallel_process_termination();
 
+    w85_st_push("pressure_cg");
     gnpno = E->mesh.npno;
     gneq = E->mesh.neq;
     npno = E->lmesh.npno;
@@ -1221,7 +1225,9 @@ static float solve_Ahat_p_fhat_CG(struct All_variables *E,
 
 
     /* calculate the initial velocity residual */
+    w85_st_push("momentum_residual");
     v_res = initial_vel_residual(E, V, P, F, imp);
+    w85_st_pop();
 
 
     /* initial residual r1 = div(V) */
@@ -1284,9 +1290,13 @@ static float solve_Ahat_p_fhat_CG(struct All_variables *E,
 
 
         /* solve K*u1 = grad(s2) for u1 */
+        w85_st_push("pressure_gradient");
         assemble_grad_p(E, s2, F, lev);
+        w85_st_pop();
+        w85_st_push("velocity_inner");
         valid = solve_del2_u(E, E->u1, F,
             pices_stokes_inner_tolerance(E,F,lev,imp*v_res), lev);
+        w85_st_pop();
         if(((E->pices.enabled && E->pices.eba) || p5_coupled()) && !valid)
             pices_fail(E,"P3 Stokes inner velocity solve did not converge");
         if(!valid && (E->parallel.me==0)) {
@@ -1301,7 +1311,9 @@ static float solve_Ahat_p_fhat_CG(struct All_variables *E,
 
         /* The outer CG path follows CitcomS' split compressible strategy:
          * C*u is held on the outer-loop right hand side. */
+        w85_st_push("pressure_divergence");
         assemble_div_u(E, E->u1, F, lev);
+        w85_st_pop();
 
 
         /* alpha = <r1, z1> / <s2, F> */
@@ -1331,8 +1343,10 @@ static float solve_Ahat_p_fhat_CG(struct All_variables *E,
 
 
         /* compute velocity and incompressibility residual */
+        w85_st_push("pressure_residual");
         assemble_div_u(E, V, F, lev);
         incompressibility_residual(E, V, F);
+        w85_st_pop();
 
         /* compute velocity and pressure corrections */
         dpressure = alpha * sqrt(global_pdot(E, s2, s2, lev)
@@ -1395,6 +1409,7 @@ static float solve_Ahat_p_fhat_CG(struct All_variables *E,
         if(!converged)pices_fail(E,"P3 Stokes outer solve did not converge; refusing further advancement/checkpoint");
     }
     *steps_max=count;
+    w85_st_pop();
 
     return(residual);
 }
@@ -2535,8 +2550,10 @@ static double initial_vel_residual(struct All_variables *E,
 
 
     /* solve K*u1 = F for u1 */
+    w85_st_push("velocity_initial");
     valid = solve_del2_u(E, E->u1, F,
         pices_stokes_inner_tolerance(E,F,lev,imp*v_res), lev);
+    w85_st_pop();
     if(((E->pices.enabled && E->pices.eba) || p5_coupled()) && !valid)
         pices_fail(E,"P3 initial momentum correction did not converge");
     if(!valid && (E->parallel.me==0)) {

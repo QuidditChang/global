@@ -37,6 +37,7 @@
 #include <sys/types.h>
 #include "element_definitions.h"
 #include "global_defs.h"
+#include "w85_stokes.h"
 #include "parsing.h"
 #include "Steinberger_nuref.h"
 #include "phase_change.h"
@@ -414,15 +415,23 @@ void get_system_viscosity(E,propogate,evisc,visc)
 	find_trench_location(E);
     }*/
 
+    w85_st_push("viscosity");
+    w85_st_push("viscosity_temperature");
     if(E->viscosity.TDEPV || steinberger_is_family(E->viscosity.RHEOL))
         visc_from_T(E,evisc,propogate);
     else
         visc_from_mat(E,evisc);
+    w85_st_pop();
 
-    if(E->viscosity.CDEPV && E->monitor.solution_cycles > 5)	/* compositional prefactor */
+    if(E->viscosity.CDEPV && E->monitor.solution_cycles > 5) {
+      w85_st_push("viscosity_composition");
       visc_from_C(E,evisc,E->oldEVI[E->mesh.levmax]);
+      w85_st_pop();
+    }
 
+    w85_st_push("viscosity_pPv");
     visc_from_pPv(E,evisc);
+    w85_st_pop();
 
     if(E->viscosity.SDEPV)
       visc_from_S(E,evisc,propogate);
@@ -437,7 +446,9 @@ void get_system_viscosity(E,propogate,evisc,visc)
        record_tracer_visc(E,E->oldEVI[E->mesh.levmax]); */
 
     /* Lijun add plate boundary features*/
+    w85_st_push("viscosity_trench");
     visc_from_PB(E,evisc,propogate);
+    w85_st_pop();
 
     //if(E->monitor.solution_cycles < 4000) {
         //weak_slab_hinge_wedge(E,evisc);
@@ -451,6 +462,7 @@ void get_system_viscosity(E,propogate,evisc,visc)
        apply_smooth_viscbc(E,evisc);
     }*/
 
+    w85_st_push("viscosity_limits");
     /* min/max cut-off */
     if(E->viscosity.MAX) {
         for(m=1;m<=E->sphere.caps_per_proc;m++)
@@ -476,6 +488,7 @@ void get_system_viscosity(E,propogate,evisc,visc)
                         evisc[m][(i-1)*vpts + j] = E->viscosity.min_value;
     }
 
+    w85_st_pop();
     //if(E->viscosity.CDEPV && E->monitor.solution_cycles > 5)    /* compositional prefactor */
       //visc_from_C2(E,evisc,E->oldEVI[E->mesh.levmax]);
 
@@ -491,10 +504,14 @@ void get_system_viscosity(E,propogate,evisc,visc)
 
     /* interpolate from gauss quadrature points to node points for output, i.e., viscosity filtering */
     for(i=1;i<=2;i++) {
+       w85_st_push("viscosity_interpolation");
        visc_from_gint_to_nodes(E,evisc,visc,E->mesh.levmax);
        visc_from_nodes_to_gint(E,visc,evisc,E->mesh.levmax);
+       w85_st_pop();
        /* viscosity filtering */
+       w85_st_push("viscosity_filter410");
        viscosity_filter(E,evisc);
+       w85_st_pop();
     }
 
     /* update internal VBC */
@@ -503,6 +520,7 @@ void get_system_viscosity(E,propogate,evisc,visc)
        construct_id(E);
     }
 
+    w85_st_pop();
     return;
 }
 

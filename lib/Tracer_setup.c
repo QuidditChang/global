@@ -43,6 +43,7 @@ extern void pices_velocity_context(int, const char *);
 
 #include <math.h>
 #include "global_defs.h"
+#include "w85_tracer.h"
 #include "pices.h"
 #include "pices_volume_audit.h"
 #include "pices_volume_control.h"
@@ -402,7 +403,15 @@ static void predict_tracers(struct All_variables *E)
 
             nelem=E->trace.ielement[j][kk];
             if(E->pices.enabled)pices_velocity_context(kk,"predictor");
-            (E->trace.get_velocity)(E,j,nelem,theta0,phi0,rad0,velocity_vector);
+            {
+                int sample=w85_trace && ((w85_trace->calls++ & 1023LL)==0);
+                double start=sample?MPI_Wtime():0;
+                (E->trace.get_velocity)(E,j,nelem,theta0,phi0,rad0,velocity_vector);
+                if(sample){
+                    w85_trace->seconds+=MPI_Wtime()-start;
+                    w85_trace->samples++;
+                }
+            }
 
             for(a=0;a<3;a++) motion_v[a]=velocity_vector[a+1];
             pices_volume_control_check_velocity(E,velocity_vector);
@@ -459,7 +468,9 @@ static void predict_tracers(struct All_variables *E)
 
     /* find new tracer elements and caps */
 
+    if(w85_trace)w85_trace->push("host_search");
     find_tracers(E);
+    if(w85_trace)w85_trace->pop();
     pices_motion_end(E,1);
 
     return;
@@ -525,7 +536,15 @@ static void correct_tracers(struct All_variables *E)
             nelem=E->trace.ielement[j][kk];
 
             if(E->pices.enabled)pices_velocity_context(kk,"corrector");
-            (E->trace.get_velocity)(E,j,nelem,theta_pred,phi_pred,rad_pred,velocity_vector);
+            {
+                int sample=w85_trace && ((w85_trace->calls++ & 1023LL)==0);
+                double start=sample?MPI_Wtime():0;
+                (E->trace.get_velocity)(E,j,nelem,theta_pred,phi_pred,rad_pred,velocity_vector);
+                if(sample){
+                    w85_trace->seconds+=MPI_Wtime()-start;
+                    w85_trace->samples++;
+                }
+            }
 
             Vx_pred=velocity_vector[1];
             Vy_pred=velocity_vector[2];
@@ -557,7 +576,9 @@ static void correct_tracers(struct All_variables *E)
 
     /* find new tracer elements and caps */
 
+    if(w85_trace)w85_trace->push("host_search");
     find_tracers(E);
+    if(w85_trace)w85_trace->pop();
     pices_motion_end(E,2);
 
     return;
@@ -664,10 +685,12 @@ static void find_tracers(struct All_variables *E)
       parallel_process_termination();
     */
 
+    if(w85_trace)w85_trace->push("mpi_migration");
     if (E->parallel.nprocxy == 12)
         full_lost_souls(E);
     else
         regional_lost_souls(E);
+    if(w85_trace)w85_trace->pop();
 
     /* Free later arrays */
 
