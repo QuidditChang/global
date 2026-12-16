@@ -843,7 +843,14 @@ static void report_empty_elements(struct All_variables *E)
     local[0]=coverage_before_valid?coverage_before_particles:E->trace.ntracers[1];
     local[1]=E->trace.ntracers[1];
     MPI_Allreduce(local,global,5,MPI_LONG_LONG_INT,MPI_SUM,E->parallel.world);
-    if(global[0]!=global[1] || global[2] || global[3])pices_fail(E,"particle conservation/host/count failure");
+    if(global[0]!=global[1] || global[2] || global[3]) {
+        if(local[2] || local[3] || E->parallel.me==0) {
+            fprintf(stderr,"PICES_BALANCE_FAILURE rank=%d step=%d before=%lld after=%lld invalid_hosts=%lld count_mismatch_elements=%lld local_invalid=%lld local_mismatch=%lld\n",
+                    E->parallel.me,step,global[0],global[1],global[2],global[3],local[2],local[3]);
+            fflush(stderr);
+        }
+        pices_fail(E,"particle conservation/host/count failure");
+    }
     global_volume=reduce(E,volume,MPI_SUM);global_domain=reduce(E,domain,MPI_SUM);
     global_longest=reduce(E,longest,MPI_MAX);if(global_longest>peak)peak=(int)global_longest;
     if(step!=last_step)fallback_total+=global[4];
@@ -1243,18 +1250,75 @@ void pices_advance(struct All_variables *E)
     pt_pop();w85_sample_end(E);pt_end(E,ns);
 }
 
-/* Full checkpoint already restored Tp: rebuild only nonpersistent geometry. */
-void pices_restore(struct All_variables *E)
+/* The same-partition checkpoint stores the accepted element.  The flavor
+ * counts were just rebuilt from it.  A new search on a shared face can find
+ * a different, equally valid element and invalidate those counts.  Reject a
+ * bad saved host rather than relocating particles during restart. */
+static void pices_restore_particles(struct All_variables *E)
 {
-    int p,n,nodes[9]; double w[9];
-    pices_validate(E);
-    if(E->pices.initialized || E->pices.slot<0) pices_fail(E,"invalid restore lifecycle");
+    enum { TOTAL, INVALID, PROBED, CHANGED, UNRESOLVED, MISMATCH, NSTATS };
+    long long local[NSTATS]={0},global[NSTATS];
+    int p,e;
+    const int audit=pt_on() && getenv("PICES_W85_PHASE_INTERVAL")!=NULL;
+    int *delta=audit?calloc(E->lmesh.nel+1,sizeof(int)):NULL;
+    int checked=E->trace.istat_elements_checked,full=E->trace.istat1;
+    if(audit && !delta)pices_fail(E,"restart host audit allocation failed");
+    local[TOTAL]=E->trace.ntracers[1];
     for(p=1;p<=E->trace.ntracers[1];p++) {
         double tp=E->trace.extraq[1][E->pices.slot][p];
-        E->trace.ielement[1][p]=-99;
-        tracer_temperature_weights(E,1,p,nodes,w);
+        double **q=E->trace.basicq[1];
+        int saved=E->trace.ielement[1][p];
         if(!pices_temperature_valid(E,tp)) pices_fail(E,"invalid restored Tp");
+        if(!pices_motion_host_valid(E,1,p)) {
+            if(++local[INVALID]<=2)
+                fprintf(stderr,"PICES_RESTART_INVALID rank=%d step=%d particle=%d saved=%d spherical=%.17g,%.17g,%.17g xyz=%.17g,%.17g,%.17g\n",
+                        E->parallel.me,E->monitor.solution_cycles,p,saved,
+                        q[0][p],q[1][p],q[2][p],q[3][p],q[4][p],q[5][p]);
+            continue;
+        }
+        /* W85 only: replay the legacy search without assigning its result.
+         * The radial locator has an open top and aborts on equality. */
+        if(audit) {
+            int blind;
+            if(q[2][p]>=E->sx[1][3][E->lmesh.noz]) {
+                local[UNRESOLVED]++;
+                continue;
+            }
+            blind=E->trace.iget_element(E,1,p,-99,q[3][p],q[4][p],q[5][p],
+                                        q[0][p],q[1][p],q[2][p]);
+            if(blind<1 || blind>E->lmesh.nel) {local[UNRESOLVED]++;continue;}
+            local[PROBED]++;
+            if(blind!=saved) {
+                delta[saved]--;delta[blind]++;
+                if(++local[CHANGED]<=2)
+                    fprintf(stderr,"PICES_RESTART_TIE rank=%d step=%d particle=%d saved=%d blind=%d spherical=%.17g,%.17g,%.17g\n",
+                            E->parallel.me,E->monitor.solution_cycles,p,saved,blind,q[0][p],q[1][p],q[2][p]);
+            }
+        }
     }
+    if(audit) {
+        E->trace.istat_elements_checked=checked;
+        E->trace.istat1=full;
+        for(e=1;e<=E->lmesh.nel;e++)if(delta[e])local[MISMATCH]++;
+        free(delta);
+    }
+    if(local[INVALID] || local[CHANGED])fflush(stderr);
+    MPI_Allreduce(local,global,NSTATS,MPI_LONG_LONG_INT,MPI_SUM,E->parallel.world);
+    if(E->parallel.me==0) {
+        fprintf(E->fp,"PICES_RESTART_HOSTS step=%d particles=%lld invalid_saved=%lld blind_probed=%lld blind_changed=%lld blind_unresolved=%lld blind_count_mismatch_elements=%lld\n",
+                E->monitor.solution_cycles,global[TOTAL],global[INVALID],global[PROBED],
+                global[CHANGED],global[UNRESOLVED],global[MISMATCH]);
+        fflush(E->fp);
+    }
+    if(global[INVALID])pices_fail(E,"invalid restored particle host or interpolation weights");
+}
+
+void pices_restore(struct All_variables *E)
+{
+    int n;
+    pices_validate(E);
+    if(E->pices.initialized || E->pices.slot<0) pices_fail(E,"invalid restore lifecycle");
+    pices_restore_particles(E);
     for(n=1;n<=E->lmesh.nno;n++)
         if(!pices_temperature_valid(E,E->T[1][n])) pices_fail(E,"invalid restored T");
     if(E->pices.p4 && E->control.lith_age) {
