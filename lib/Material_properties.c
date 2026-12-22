@@ -453,14 +453,18 @@ double nodal_conductivity_diagnostic(struct All_variables *E, int cap, int node,
         k_total *= pPv_conductivity_factor(E, fraction);
     }
 
+    k_total *= E->control.reference_conductivity;
+    if(E->control.ulvz_k_W_mK>0.)
+        k_total = ulvz_conductivity(k_total, E->composition.comp_node[cap][20][node],
+                                    E->control.ulvz_k_W_mK/E->data.k0);
     switch(component) {
     case CONDUCTIVITY_KD: return kd;
     case CONDUCTIVITY_KT: return kT;
     case CONDUCTIVITY_KC: return kC;
     case CONDUCTIVITY_K_TOTAL:
-        return E->control.reference_conductivity * k_total;
+        return k_total;
     case CONDUCTIVITY_KAPPA_EFF:
-        return E->control.reference_conductivity * k_total / (rho * cp);
+        return k_total / (rho * cp);
     case CONDUCTIVITY_RHO_REF: return rho;
     case CONDUCTIVITY_CP: return cp;
     default:

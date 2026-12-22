@@ -122,6 +122,7 @@ class Advection_diffusion(CitcomComponent):
         kd_lower_quadratic = prop.float("kd_lower_quadratic", default=-0.81)
         kT_exponent = prop.float("kT_exponent", default=0.0)
         kC_ratio = prop.float("kC_ratio", default=1.0)
+        ulvz_k_W_mK = prop.float("ulvz_k_W_mK", default=0.0)
         kC_primordial_flavor = prop.int("kC_primordial_flavor", default=1)
 
 

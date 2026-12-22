@@ -211,6 +211,9 @@ static double conductivity_at_gp(struct All_variables *E, int cap,
         E, cap, element, E->control.reference_conductivity) * kT;
     k_nd *= pPv_conductivity_factor(E,
         pPv_fraction_at_gp(E, cap, element, gp, temperature));
+    if(E->control.ulvz_k_W_mK>0.)
+        k_nd = ulvz_conductivity(k_nd, E->composition.comp_el[cap][20][element],
+                                  E->control.ulvz_k_W_mK/E->data.k0);
     return k_nd * E->data.k0;
 }
 

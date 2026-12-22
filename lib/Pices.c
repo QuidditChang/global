@@ -78,6 +78,12 @@ static int fixed(struct All_variables *E,int n)
 
 #include "w85_reservoir.h"
 
+/* wr.enabled depends only on the collectively agreed sampling interval. */
+int pices_ulvz_sample_step(struct All_variables *E)
+{
+    return E->monitor.solution_cycles==0 || wr.enabled;
+}
+
 void pices_parameters(struct All_variables *E)
 {
     char method[32],projection[32],volume_mode[32],volume_number[64],*volume_end;
@@ -142,6 +148,16 @@ void pices_validate(struct All_variables *E)
 {
     int i;
     if(!E->pices.enabled) return;
+    const int ulvz = E->viscosity.ulvz_thickness_km > 0.;
+    const int comp_visc = E->viscosity.CDEPV && E->control.tracer &&
+        E->pices.p4 && E->pices.eba && E->composition.on &&
+        E->composition.ichemical_buoyancy && E->composition.ibuoy_type==1 &&
+        E->trace.nflavors==25 && E->composition.ncomp==24 &&
+        E->control.kC_primordial_flavor==24 && E->viscosity.RHEOL==7 &&
+        E->viscosity.FROM_SYSTEM && E->viscosity.update_allowed &&
+        !E->viscosity.SDEPV && !E->viscosity.PDEPV && !E->viscosity.FREEZE &&
+        !E->viscosity.channel && !E->viscosity.wedge &&
+        !E->viscosity.weak_blobs && !E->viscosity.weak_zones;
     if(E->pices.p4 && (!E->pices.eba || (E->control.lith_age &&
        (!E->control.lith_age_asml || !E->control.lith_age_time || E->control.temperature_bound_adj))))
         pices_fail(E,"P4 requires P3 EBA and relaxed TA with time-dependent ages and no boundary adjustment");
@@ -158,7 +174,7 @@ void pices_validate(struct All_variables *E)
             pices_fail(E,"composition checkpoint requires P4 heat-state schema");
         if(!E->viscosity.update_allowed || !E->viscosity.FROM_SYSTEM ||
            (E->viscosity.RHEOL!=1 && !steinberger_is_family(E->viscosity.RHEOL)) || E->viscosity.SDEPV ||
-           E->viscosity.PDEPV || E->viscosity.CDEPV || E->viscosity.FREEZE ||
+           E->viscosity.PDEPV || (E->viscosity.CDEPV && !comp_visc) || E->viscosity.FREEZE ||
            E->viscosity.channel || E->viscosity.wedge || E->viscosity.weak_blobs || E->viscosity.weak_zones) {
             char why[512];
             snprintf(why,sizeof(why),
@@ -176,8 +192,34 @@ void pices_validate(struct All_variables *E)
                 pices_fail(E,"P2 checkpoint requires uniform temperature-independent viscosity");
     }
     if(E->composition.on && (!E->pices.eba || E->composition.ibuoy_type!=1 ||
-       E->viscosity.CDEPV || E->composition.ncomp!=E->trace.nflavors-1))
-        pices_fail(E,"P8a supports EBA ratio composition without compositional rheology");
+       E->composition.ncomp!=E->trace.nflavors-1))
+        pices_fail(E,"P8a supports EBA ratio composition");
+    if(!isfinite(E->viscosity.ulvz_thickness_km) || E->viscosity.ulvz_thickness_km<0 ||
+       (ulvz && (!E->pices.p4 || !E->pices.eba || !E->control.tracer ||
+        !E->composition.on || !E->composition.ichemical_buoyancy ||
+        E->trace.nflavors!=25 || E->control.kC_primordial_flavor!=24 ||
+        E->trace.ic_method_for_flavors!=0 || E->trace.ic_method!=0)))
+        pices_fail(E,"ulvz_thickness_km requires P4 EBA and 25 layered ratio flavors with primordial 24");
+    if(E->control.ulvz_k_W_mK!=0 && (!ulvz || !(E->control.ulvz_k_W_mK>0) ||
+       !isfinite(E->control.ulvz_k_W_mK) || E->control.kC_ratio!=1 ||
+       !(E->data.k0>0) || !isfinite(E->data.k0)))
+        pices_fail(E,"ulvz_k_W_mK requires C21, a positive SI conductivity, k0>0 and kC_ratio=1");
+    if(E->viscosity.CDEPV && !comp_visc)
+        pices_fail(E,"PICES CDEPV requires P4 EBA Vis7, VISC_UPDATE and 25 ratio flavors");
+    if(E->viscosity.cdepv_element && !comp_visc)
+        pices_fail(E,"cdepv_element requires PICES CDEPV");
+    if(comp_visc) {
+        for(i=0;i<25;i++) {
+            double factor_log=E->viscosity.cdepv_ff[i];
+            if(!isfinite(factor_log) || (factor_log!=0 && i!=24 && !(i==21 && ulvz)))
+                pices_fail(E,"PICES cdepv_ff must be 1 except C24 and enabled C21");
+        }
+    }
+    if(E->viscosity.ulvz_visc_min!=0 && (!ulvz || !comp_visc || !E->viscosity.MIN ||
+       !isfinite(E->viscosity.ulvz_visc_min) || !(E->viscosity.ulvz_visc_min>0) ||
+       !((float)E->viscosity.ulvz_visc_min>0) || !isfinite(E->viscosity.min_value) ||
+       E->viscosity.ulvz_visc_min>E->viscosity.min_value))
+        pices_fail(E,"ulvz_visc_min requires C21, CDEPV and 0 < local minimum <= visc_min");
     if(E->trace.reclassify_flavors && (E->trace.nflavors!=25 ||
        E->control.kC_primordial_flavor!=24 || !E->composition.on ||
        !E->pices.p4 || !E->control.lith_age))
@@ -1008,12 +1050,16 @@ static void report_empty_elements(struct All_variables *E)
 
 static void composition_check(struct All_variables *E)
 {
-    int e,i,p,total,primordial=0,global_primordial;
+    int e,i,p,total,counts[2]={0,0},global[2];
+    const int ulvz=E->viscosity.ulvz_thickness_km>0;
     double error=0,global_error,cmin=1,cmax=0,global_min,global_max;
     if(!E->composition.on)return;
     report_empty_elements(E);
-    for(p=1;p<=E->trace.ntracers[1];p++)
-        if(E->trace.extraq[1][0][p]==E->control.kC_primordial_flavor)primordial++;
+    for(p=1;p<=E->trace.ntracers[1];p++) {
+        double flavor=E->trace.extraq[1][0][p];
+        if(flavor==E->control.kC_primordial_flavor)counts[0]++;
+        if(ulvz && flavor==21)counts[1]++;
+    }
     for(e=1;e<=E->lmesh.nel;e++) {
         total=0;
         for(i=0;i<E->trace.nflavors;i++)total+=E->trace.ntracer_flavor[1][i][e];
@@ -1028,13 +1074,16 @@ static void composition_check(struct All_variables *E)
             cmin=fmin(cmin,c);cmax=fmax(cmax,c);
         }
     }
-    MPI_Allreduce(&primordial,&global_primordial,1,MPI_INT,MPI_SUM,E->parallel.world);
+    MPI_Allreduce(counts,global,ulvz?2:1,MPI_INT,MPI_SUM,E->parallel.world);
     global_error=reduce(E,error,MPI_MAX);
     global_min=reduce(E,cmin,MPI_MIN);global_max=reduce(E,cmax,MPI_MAX);
     if(global_error>1e-12)pices_fail(E,"composition/count mismatch");
     pices_composition_volume_check(E);
     fprintf(E->fp,"PICES_COMPOSITION step=%d primordial=%d error=%.17g Cmin=%.17g Cmax=%.17g kC_ratio=%.17g\n",
-        E->monitor.solution_cycles,global_primordial,global_error,global_min,global_max,E->control.kC_ratio);
+        E->monitor.solution_cycles,global[0],global_error,global_min,global_max,E->control.kC_ratio);
+    if(ulvz && E->parallel.me==0)
+        fprintf(E->fp,"PICES_ULVZ_COUNT step=%d C21_particles=%d C24_particles=%d\n",
+                E->monitor.solution_cycles,global[1],global[0]);
 }
 
 /* Same executable/decomposition only: hash initialized physical arrays, not

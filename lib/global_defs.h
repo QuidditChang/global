@@ -541,6 +541,7 @@ struct CONTROL {
     float kd_lower_linear;
     float kd_lower_quadratic;
     float kT_exponent;   /* Deschamps k~_T temperature exponent a (default 0 = degenerate leg) */
+    double ulvz_k_W_mK;  /* fixed C21 endmember in SI, 0 inherits host */
     float kC_ratio;      /* Deschamps k~_C enriched/normal conductivity ratio R_C */
     int kC_primordial_flavor; /* tracer flavor supplying C_prim in k~_C */
     float VBXtopval;

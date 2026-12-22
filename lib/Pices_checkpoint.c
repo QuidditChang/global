@@ -63,7 +63,8 @@ static void volume_ledger_valid(struct All_variables *E) {
   total+=E->pices.volume_baseline[f];source+=E->pices.volume_source[f];
  }
  if(!isfinite(total) || total<=0 || !isfinite(source) || fabs(source)>1e-10*total ||
-    E->pices.volume_source[24]!=0)pices_fail(E,"unbalanced composition-volume checkpoint sources");
+    E->pices.volume_source[24]!=0 ||
+    (E->viscosity.ulvz_thickness_km>0 && E->pices.volume_source[21]!=0))pices_fail(E,"unbalanced composition-volume checkpoint sources");
  for(f=0;f<25;f++)if(E->pices.volume_baseline[f]+E->pices.volume_source[f]<-1e-10*total)
   pices_fail(E,"negative composition-volume checkpoint target");
 }
@@ -195,6 +196,16 @@ static void fingerprint(struct All_variables *E,char out[65],int legacy_coverage
   pices_sha_add(&s,E->pices.emass+8,E->lmesh.nel*8*sizeof(double));
  }
  if(E->composition.on) {
+  /* No new bytes for historical cases. Restore accepted EVI/VI exactly;
+   * these switches affect the next regular viscosity rebuild only. */
+  if(E->viscosity.CDEPV || E->viscosity.ulvz_thickness_km>0) {
+   double ulvz[]={21,1,E->viscosity.ulvz_thickness_km,E->control.ulvz_k_W_mK,
+    E->viscosity.CDEPV,
+    E->viscosity.cdepv_element,E->viscosity.ulvz_visc_min};
+   pices_sha_add(&s,ulvz,sizeof(ulvz));
+   if(E->viscosity.CDEPV)
+    pices_sha_add(&s,E->viscosity.cdepv_ff,25*sizeof(float));
+  }
   double composition[]={8,E->composition.ibuoy_type,E->composition.ncomp,
    E->composition.ichemical_buoyancy,E->trace.reclassify_flavors,
    E->control.kC_primordial_flavor};

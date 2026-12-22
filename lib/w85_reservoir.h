@@ -20,7 +20,7 @@ enum {
     WR_NLEDGER
 };
 enum { WR_VOL, WR_TEMP, WR_MASS, WR_CAP, WR_SENS, WR_NINV };
-enum { WR_ALL, WR_C24, WR_OTHER, WR_NREG };
+enum { WR_ALL, WR_C24, WR_OTHER, WR_C21, WR_NREG };
 enum { WR_K, WR_KT, WR_KC, WR_RAD, WR_VIS, WR_THERM, WR_MOVE, WR_NPART };
 enum { WR_BIN_K=5, WR_OVER=5000/WR_BIN_K };
 enum { WR_AREA, WR_VR, WR_ADV, WR_BACKGROUND, WR_DEEP, WR_SHALLOW, WR_NFACE };
@@ -41,7 +41,7 @@ static struct {
     int enabled,interval,configured,first;
     double r[WR_BANDS+1];
     double maxima[WR_BANDS][WR_NREG];
-    struct W85_prev { double c, sensible; } *prev;
+    struct W85_prev { double c, c21, sensible; } *prev;
     struct W85_res_data local;
 } wr;
 
@@ -148,7 +148,8 @@ static void w85_res_inventory(struct All_variables *E,const double *T,int end)
         double cell[WR_NINV]={0};
         double c=(E->composition.on && E->composition.ncomp>=24)?
                   E->composition.comp_el[1][23][e]:0.0;
-        const double factor[WR_NREG]={1,c,1-c};
+        double c21=E->viscosity.ulvz_thickness_km>0 ? E->composition.comp_el[1][20][e] : 0.;
+        const double factor[WR_NREG]={1,c,fmax(0.,1.-c-c21),c21};
         double kc=0,pref=0;
         if(end) {
             kc=conductivity_element_composition_factor(E,1,e);
@@ -179,6 +180,8 @@ static void w85_res_inventory(struct All_variables *E,const double *T,int end)
                 int bin=kelvin>=WR_OVER*WR_BIN_K ? WR_OVER : (int)(kelvin/WR_BIN_K);
                 if(E->control.pPv_enabled && E->control.pPv_k_ratio!=1.)
                     k*=pPv_conductivity_factor(E,pPv_fraction_at_gp(E,1,e,g,t));
+                if(E->control.ulvz_k_W_mK>0.)
+                    k=ulvz_conductivity(k,c21,E->control.ulvz_k_W_mK);
                 for(j=0;j<WR_NREG;j++)if(factor[j]>0) {
                     double vol=factor[j]*w;
                     double *part=wr.local.part[b][j];
@@ -192,13 +195,15 @@ static void w85_res_inventory(struct All_variables *E,const double *T,int end)
         }
         if(!end) {
             wr.prev[e].c=c;
+            wr.prev[e].c21=c21;
             wr.prev[e].sensible=cell[WR_SENS];
         } else {
             /* Symmetric product rule per element. This splits a changing
              * weighted inventory without attributing composition transport
              * to a thermal source. Heat uses the post-transport fractions. */
             const double *q=diagnostics.q+e*PD_NQ;
-            double old[WR_NREG]={1,wr.prev[e].c,1-wr.prev[e].c};
+            double old[WR_NREG]={1,wr.prev[e].c,
+                fmax(0.,1.-wr.prev[e].c-wr.prev[e].c21),wr.prev[e].c21};
             double s0=wr.prev[e].sensible,s1=cell[WR_SENS];
             for(j=0;j<WR_NREG;j++) {
                 double *part=wr.local.part[b][j];
@@ -362,8 +367,11 @@ static void w85_res_finish(struct All_variables *E,const double *T,const double 
         PD_BEFORE,PD_AFTER,PD_REMAP,PD_REBASE,PD_HEAT,PD_BOUNDARY,PD_TASTORE,
         PD_RECON,PD_QINTERNAL,PD_QADI,PD_QVISC,PD_QPHASE,PD_QRAW
     };
-    static const char *prefix[WR_NREG]={"","c24_","other_"};
-    static const char *names[WR_NREG]={"all","c24","other"};
+    /* "other" is the remainder after both protected flavors. Preserve
+     * the three original output rows when the basal split is disabled. */
+    static const char *prefix[WR_NREG]={"","c24_","other_","c21_"};
+    static const char *names[WR_NREG]={"all","c24","other","c21"};
+    const int regions=E->viscosity.ulvz_thickness_km>0 ? WR_NREG : WR_C21;
     static struct W85_res_data total;
     double maxima[WR_BANDS][WR_NREG];
     double sums[PD_NVALUES]={0},difference=0,partition=0,stage_error=0;
@@ -420,7 +428,7 @@ static void w85_res_finish(struct All_variables *E,const double *T,const double 
                 l[WR_TA_AFTER],l[WR_TA_POS],l[WR_TA_NEG],exchange,residual);
         fprintf(E->fp,"W85_RESERVOIR step=%d band=%d top_km=%.9g bottom_km=%.9g dt_s=%.17g",
                 step,b,top,bottom,dt_s);
-        for(j=0;j<WR_NREG;j++) {
+        for(j=0;j<regions;j++) {
             const double *initial=total.inventory[0][b][j];
             const double *final=total.inventory[1][b][j];
             const char *p=prefix[j];
@@ -434,7 +442,7 @@ static void w85_res_finish(struct All_variables *E,const double *T,const double 
                     p,w85_res_mean_K(E,initial[WR_TEMP],initial[WR_VOL]));
         }
         fprintf(E->fp,"\n");
-        for(j=0;j<WR_NREG;j++) {
+        for(j=0;j<regions;j++) {
             const double *u=total.part[b][j],*hist=total.hist[b][j];
             double vol=total.inventory[1][b][j][WR_VOL];
             double inv=vol>0?1./vol:0;
@@ -451,11 +459,12 @@ static void w85_res_finish(struct All_variables *E,const double *T,const double 
         }
         for(j=0;j<2;j++)for(i=0;i<WR_NINV;i++)
             partition=fmax(partition,fabs(total.inventory[j][b][WR_ALL][i]-
-                      total.inventory[j][b][WR_C24][i]-total.inventory[j][b][WR_OTHER][i]));
+                      total.inventory[j][b][WR_C24][i]-total.inventory[j][b][WR_OTHER][i]-
+                      total.inventory[j][b][WR_C21][i]));
     }
     /* Pool histograms at the root. A mean of layer percentiles would
      * not recover a percentile of the entire partition. */
-    for(j=0;j<WR_NREG;j++) {
+    for(j=0;j<regions;j++) {
         double hist[WR_OVER+1]={0},vol=0,maximum=0;
         for(b=0;b<WR_BANDS;b++) {
             vol+=total.inventory[1][b][j][WR_VOL];

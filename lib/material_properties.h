@@ -27,6 +27,17 @@
  */
 
 
+#ifndef CITCOMS_MATERIAL_PROPERTIES_H
+#define CITCOMS_MATERIAL_PROPERTIES_H
+/* Mix only after applying the depth, T and pPv laws to the host. Both
+ * conductivities must be in the same units. Preserve pure endpoints. */
+static inline double ulvz_conductivity(double host, double c21, double pure)
+{
+    if(c21<=0.)return host;
+    if(c21>=1.)return pure;
+    return (1.-c21)*host + c21*pure;
+}
+
 void mat_prop_allocate(struct All_variables *E);
 void mat_prop_free(struct All_variables *E);
 void reference_state(struct All_variables *E);
@@ -53,3 +64,4 @@ double nodal_conductivity_diagnostic(struct All_variables *E, int cap, int node,
 
 
 void density(struct All_variables *E, double *rho);
+#endif

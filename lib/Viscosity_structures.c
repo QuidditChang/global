@@ -34,9 +34,11 @@
 #include <float.h>
 #include <string.h>
 #include <ctype.h>
+#include <stdlib.h>
 #include <sys/types.h>
 #include "element_definitions.h"
 #include "global_defs.h"
+#include "pices.h"
 #include "w85_stokes.h"
 #include "parsing.h"
 #include "Steinberger_nuref.h"
@@ -313,6 +315,9 @@ void viscosity_system_input(struct All_variables *E)
       input_float("sdepv_misfit",&(E->viscosity.sdepv_misfit),"0.001",m);
 
 
+    input_boolean("cdepv_element",&E->viscosity.cdepv_element,"off",m);
+    input_double("ulvz_thickness_km",&E->viscosity.ulvz_thickness_km,"0",m);
+    input_double("ulvz_visc_min",&E->viscosity.ulvz_visc_min,"0",m);
     input_boolean("CDEPV",&(E->viscosity.CDEPV),"off",m);
     if(E->viscosity.CDEPV){
       /* compositional viscosity */
@@ -322,12 +327,33 @@ void viscosity_system_input(struct All_variables *E)
       }
       if(E->trace.nflavors > 30)
 	myerror(E,"error: too many flavors for CDEPV");
-      /* read in flavor factors */
-      input_float_vector("cdepv_ff",E->trace.nflavors,
-			 (E->viscosity.cdepv_ff),m);
-      /* and take the log because we're using a geometric avg */
-      for(i=0;i<E->trace.nflavors;i++)
-	E->viscosity.cdepv_ff[i] = log(E->viscosity.cdepv_ff[i]);
+      /* The PG parser historically permits partial lists. PICES needs the
+       * exact endmember vector, including background at index zero. */
+      {
+        char method[1024];
+        input_string("energy_solver",method,"pg",m);
+        if(!strcmp(method,"pices")) {
+            char text[1024], *pos=text, *end;
+            input_string("cdepv_ff",text,"",m);
+            for(i=0;i<E->trace.nflavors;i++) {
+                float f=strtof(pos,&end);
+                if(pos==end || !isfinite(f) || !(f>0))
+                    myerror(E,"PICES cdepv_ff needs finite positive factors");
+                while(isspace((unsigned char)*end)) end++;
+                if(*end != (i+1<E->trace.nflavors ? ',' : '\0'))
+                    myerror(E,"PICES cdepv_ff needs exactly one factor per flavor");
+                E->viscosity.cdepv_ff[i]=f;
+                pos=end+1;
+            }
+        } else {
+            input_float_vector("cdepv_ff",E->trace.nflavors,E->viscosity.cdepv_ff,m);
+        }
+      }
+      for(i=0;i<E->trace.nflavors;i++) {
+        if(!isfinite(E->viscosity.cdepv_ff[i]) || E->viscosity.cdepv_ff[i]<=0)
+            myerror(E,"cdepv_ff factors must be positive and finite");
+        E->viscosity.cdepv_ff[i]=log(E->viscosity.cdepv_ff[i]);
+      }
     }
 
 
@@ -372,7 +398,112 @@ void viscosity_input(struct All_variables *E)
 
 
 
-/* ============================================ */
+/* Ratio composition stores flavor f at f-1. TWW/MASS use float weights,
+ * so a pure endmember projected to nodes can exceed one by a few ulps. */
+static double pices_rheology_fraction(struct All_variables *E, double c)
+{
+    if(!isfinite(c) || c < -1.e-5 || c > 1.0+1.e-5)
+        myerror(E,"Invalid PICES fraction in compositional viscosity");
+    return c < 0.0 ? 0.0 : (c > 1.0 ? 1.0 : c);
+}
+
+/* PICES validation restricts non-unit CDEPV factors to C21 and C24.
+ * As in visc_from_C, cdepv_ff holds log(f). Q1 interpolation commutes
+ * with the weighted sum of logs, but not with exp or the viscosity cutoffs.
+ * No geological overrides, age fields or previous viscosity are needed. */
+static void visc_from_pices_C(struct All_variables *E, float **evisc)
+{
+    const double l21 = E->viscosity.cdepv_ff[21], l24 = E->viscosity.cdepv_ff[24];
+    const int elemental = E->viscosity.cdepv_element;
+    const int ends = enodes[E->mesh.nsd], vpts = vpoints[E->mesh.nsd];
+    int m, e, a, gp;
+
+    if(l21 == 0.0 && l24 == 0.0) return;
+    for(m=1; m<=E->sphere.caps_per_proc; m++) {
+        double **fraction = elemental ? E->composition.comp_el[m] : E->composition.comp_node[m];
+        for(e=1; e<=E->lmesh.nel; e++) {
+            double log_factor[9], factor = 1.0;
+            int active = 0;
+            for(a=1; a<=(elemental ? 1 : ends); a++) {
+                int id = elemental ? e : E->ien[m][e].node[a];
+                double c21 = pices_rheology_fraction(E,fraction[20][id]);
+                double c24 = pices_rheology_fraction(E,fraction[23][id]);
+                if(c21+c24 > 1.0+1.e-5)
+                    myerror(E,"C21+C24 exceeds unity in PICES viscosity");
+                log_factor[a] = c21*l21 + c24*l24;
+                if(log_factor[a] != 0.0) active = 1;
+            }
+            if(!active) continue;
+            if(elemental) factor = exp(log_factor[1]);
+            for(gp=1; gp<=vpts; gp++) {
+                int id = (e-1)*vpts+gp;
+                double eta;
+                if(!elemental) {
+                    double log_gp = 0.0;
+                    for(a=1; a<=ends; a++)
+                        log_gp += E->N.vpt[GNVINDEX(a,gp)] * log_factor[a];
+                    factor = exp(log_gp);
+                }
+                eta = evisc[m][id] * factor;
+                if(!isfinite(eta) || eta <= 0.0 || eta > FLT_MAX || (float)eta == 0.0f)
+                    myerror(E,"Invalid PICES compositional viscosity before limits");
+                evisc[m][id] = (float)eta;
+            }
+        }
+    }
+}
+
+/* Always use the local element fraction for the cutoff. A weak neighbor
+ * alone must not unlock the lower bound in a cell with no C21. */
+static float pices_viscosity_floor(struct All_variables *E, int m, int e)
+{
+    double c = pices_rheology_fraction(E,E->composition.comp_el[m][20][e]);
+    double host = E->viscosity.min_value, ulvz = E->viscosity.ulvz_visc_min;
+    if(c == 0.0) return E->viscosity.min_value;
+    if(c == 1.0) return (float)ulvz;
+    return (float)exp((1.0-c)*log(host) + c*log(ulvz));
+}
+
+/* Same material mask for all stages and both CDEPV samplers. Weight each
+ * cell by its volume times C21 and its velocity quadrature points equally.
+ * Count points at VMIN immediately after applying limits, before smoothing. */
+enum { UV_RAW, UV_COMP, UV_LIMITED, UV_FILTERED, UV_HITS, UV_VOLUME, UV_COUNT };
+static void ulvz_viscosity_sample(struct All_variables *E, float **eta,
+                                  double *local, int stage)
+{
+    const int vpts = vpoints[E->mesh.nsd];
+    int m,e,g;
+    for(m=1; m<=E->sphere.caps_per_proc; m++)
+        for(e=1; e<=E->lmesh.nel; e++) {
+            double c = E->composition.comp_el[m][20][e], weight;
+            float lower = 0.0f;
+            if(c <= 0.0) continue;
+            weight = c * E->eco[m][e].area / vpts;
+            if(stage == UV_RAW) local[UV_VOLUME] += weight*vpts;
+            if(stage == UV_LIMITED && E->viscosity.MIN)
+                lower = E->viscosity.ulvz_visc_min > 0.0 ?
+                        pices_viscosity_floor(E,m,e) : E->viscosity.min_value;
+            for(g=1; g<=vpts; g++) {
+                float value = eta[m][(e-1)*vpts+g];
+                local[stage] += weight * value;
+                if(lower > 0.0f && value == lower) local[UV_HITS] += weight;
+            }
+        }
+    if(stage == UV_FILTERED) {
+        double total[UV_COUNT];
+        MPI_Reduce(local,total,UV_COUNT,MPI_DOUBLE,MPI_SUM,0,E->parallel.world);
+        if(E->parallel.me == 0 && E->fp) {
+            double volume = total[UV_VOLUME], inv = volume > 0.0 ? 1.0/volume : 0.0;
+            double scale = E->data.ref_viscosity * inv;
+            fprintf(E->fp,"PICES_ULVZ_VISCOSITY step=%d sampler=%s c21_volume_nd=%.17g"
+                    " valid=%d eta_raw_Pa_s=%.17g eta_composition_Pa_s=%.17g"
+                    " eta_limited_Pa_s=%.17g eta_filtered_Pa_s=%.17g floor_fraction=%.17g\n",
+                    E->monitor.solution_cycles,E->viscosity.cdepv_element ? "element" : "node",
+                    volume,volume>0.0,total[UV_RAW]*scale,total[UV_COMP]*scale,
+                    total[UV_LIMITED]*scale,total[UV_FILTERED]*scale,total[UV_HITS]*inv);
+        }
+    }
+}
 
 void get_system_viscosity(E,propogate,evisc,visc)
      struct All_variables *E;
@@ -410,6 +541,11 @@ void get_system_viscosity(E,propogate,evisc,visc)
     double *TG;
 
     const int vpts = vpoints[E->mesh.nsd];
+    static int last_ulvz_step = -1;
+    double ulvz_metrics[UV_COUNT] = {0};
+    const int sample = E->pices.enabled && E->viscosity.CDEPV &&
+        E->viscosity.ulvz_thickness_km > 0.0 &&
+        last_ulvz_step != E->monitor.solution_cycles && pices_ulvz_sample_step(E);
 
     /*if (E->control.lith_age_time) {
 	find_trench_location(E);
@@ -423,9 +559,14 @@ void get_system_viscosity(E,propogate,evisc,visc)
         visc_from_mat(E,evisc);
     w85_st_pop();
 
-    if(E->viscosity.CDEPV && E->monitor.solution_cycles > 5) {
+    if(E->viscosity.CDEPV && (E->pices.enabled || E->monitor.solution_cycles > 5)) {
       w85_st_push("viscosity_composition");
-      visc_from_C(E,evisc,E->oldEVI[E->mesh.levmax]);
+      if(sample) ulvz_viscosity_sample(E,evisc,ulvz_metrics,UV_RAW);
+      if(E->pices.enabled)
+          visc_from_pices_C(E,evisc);
+      else
+          visc_from_C(E,evisc,E->oldEVI[E->mesh.levmax]);
+      if(sample) ulvz_viscosity_sample(E,evisc,ulvz_metrics,UV_COMP);
       w85_st_pop();
     }
 
@@ -481,13 +622,17 @@ void get_system_viscosity(E,propogate,evisc,visc)
     }
 
     if(E->viscosity.MIN) {
+        const int local_floor = E->pices.enabled && E->viscosity.ulvz_visc_min > 0.0;
         for(m=1;m<=E->sphere.caps_per_proc;m++)
-            for(i=1;i<=E->lmesh.nel;i++)
+            for(i=1;i<=E->lmesh.nel;i++) {
+                float lower = local_floor ? pices_viscosity_floor(E,m,i) : E->viscosity.min_value;
                 for(j=1;j<=vpts;j++)
-                    if(evisc[m][(i-1)*vpts + j] < E->viscosity.min_value)
-                        evisc[m][(i-1)*vpts + j] = E->viscosity.min_value;
+                    if(evisc[m][(i-1)*vpts + j] < lower)
+                        evisc[m][(i-1)*vpts + j] = lower;
+            }
     }
 
+    if(sample) ulvz_viscosity_sample(E,evisc,ulvz_metrics,UV_LIMITED);
     w85_st_pop();
     //if(E->viscosity.CDEPV && E->monitor.solution_cycles > 5)    /* compositional prefactor */
       //visc_from_C2(E,evisc,E->oldEVI[E->mesh.levmax]);
@@ -514,6 +659,10 @@ void get_system_viscosity(E,propogate,evisc,visc)
        w85_st_pop();
     }
 
+    if(sample) {
+        ulvz_viscosity_sample(E,evisc,ulvz_metrics,UV_FILTERED);
+        last_ulvz_step = E->monitor.solution_cycles;
+    }
     /* update internal VBC */
     if(E->monitor.solution_cycles>0 && E->mesh.topvbc>=3) {
        regional_velocity_boundary_conditions(E);

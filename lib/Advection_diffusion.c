@@ -137,6 +137,7 @@ void advection_diffusion_parameters(struct All_variables *E)
        kC_ratio    = R_C in k~_C = 1+(R_C-1)*C_prim  (1 = off, k~_C=1) */
     input_float("kT_exponent",&(E->control.kT_exponent),"0.0",m);
     input_float("kC_ratio",&(E->control.kC_ratio),"1.0",m);
+    input_double("ulvz_k_W_mK",&E->control.ulvz_k_W_mK,"0",m);
     input_int("kC_primordial_flavor",
               &(E->control.kC_primordial_flavor),"1,1,nomax",m);
     input_float("kd_mantle_thickness_km",
@@ -979,6 +980,9 @@ void thermal_transport_at_gp(struct All_variables *E, int cap,
             double fraction = pPv_fraction_at_gp(E, cap, element, i, tgp[i]);
             kgp[i] *= pPv_conductivity_factor(E, fraction);
         }
+        if(E->control.ulvz_k_W_mK>0.)
+            kgp[i] = ulvz_conductivity(kgp[i], E->composition.comp_el[cap][20][element],
+                                        E->control.ulvz_k_W_mK/E->data.k0);
         kappa_eff[i] = kgp[i] / (rho_gp[i] * cp_gp[i]);
         if(!isfinite(kgp[i]) || !isfinite(kappa_eff[i]) ||
            kappa_eff[i] < 0.0) {

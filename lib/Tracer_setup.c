@@ -844,13 +844,10 @@ static void count_flavors(struct All_variables *E, int reclassify)
                 continue;
             }
 
-            /*
-             * The primordial thermo-chemical reservoir is a material identity,
-             * not a plate-reconstruction lithology.  Keep it immutable while
-             * allowing the legacy age/geometry rules below to reclassify the
-             * background mantle.
-             */
-            if(flavor == E->control.kC_primordial_flavor) {
+            /* Basal reservoir identity travels with the particle, even if
+             * it is later entrained into the shallow assimilation region. */
+            if(flavor == E->control.kC_primordial_flavor ||
+               (flavor == 21 && E->pices.enabled && E->viscosity.ulvz_thickness_km > 0)) {
                 E->trace.ntracer_flavor[j][flavor][e]++;
                 continue;
             }
@@ -1078,11 +1075,11 @@ static void count_flavors(struct All_variables *E, int reclassify)
                  E->trace.extraq[j][0][kk]=0.0;
 	      }*/
 
-	    /* Flavors 18 and 19 are reserved and are not generated.  The
-	       primordial CMB reservoir is represented exclusively by flavor 24. */
-
 	    flavor = E->trace.extraq[j][0][kk];
             if(audit_old_flavor!=flavor) {
+                if(E->pices.enabled && E->viscosity.ulvz_thickness_km > 0 &&
+                   (flavor == 21 || flavor == 24))
+                    pices_fail(E,"geological reclassification generated a basal reservoir label");
                 pices_volume_audit_transition(E,j,e,audit_old_flavor,flavor);
                 pices_composition_volume_transition(E,j,kk,audit_old_flavor,flavor);
             }
@@ -1674,9 +1671,24 @@ static void init_tracer_flavors(struct All_variables *E)
     int i;
     double flavor;
     double rad;
+    const int split = E->pices.enabled && !E->control.restart &&
+                      E->viscosity.ulvz_thickness_km > 0;
+    double ulvz_top = 0;
+    long long local[2] = {0,0}, global[2];
 
     switch(E->trace.ic_method_for_flavors){
     case 0:
+      /* Cold seed only. The first matching interface wins, so the lowest
+       * interface bounds the basal C24 pool available for partitioning. */
+      if(split) {
+          if(E->trace.nflavors != 25 || !E->trace.z_interface ||
+             !isfinite(E->data.radius_km) || E->data.radius_km <= 0)
+              pices_fail(E,"C21 seeding requires 25 layered flavors and a positive radius");
+          ulvz_top = E->sphere.ri + E->viscosity.ulvz_thickness_km / E->data.radius_km;
+          for(i=0;i<24;i++)
+              if(!isfinite(E->trace.z_interface[i]) || ulvz_top > E->trace.z_interface[i])
+                  pices_fail(E,"ULVZ thickness exceeds the initial C24 layer");
+      }
       /* ic_method_for_flavors == 0 (layered structure) */
       /* any tracer above z_interface[i] is of flavor i */
       /* any tracer below z_interface is of flavor (nflavors-1) */
@@ -1693,11 +1705,23 @@ static void init_tracer_flavors(struct All_variables *E)
                   break;
               }
           }
-		  /* Jiashun changed */
-		  /* flavor = 0; */
-
+          if(split) {
+              if(flavor == 21)
+                  pices_fail(E,"z_interface already assigns flavor 21 outside the basal split");
+              if(flavor == 24) {
+                  if(rad <= ulvz_top) flavor = 21;
+                  local[flavor == 24]++;
+              }
+          }
           E->trace.extraq[j][0][kk] = flavor;
 	}
+      }
+      if(split) {
+          MPI_Allreduce(local,global,2,MPI_LONG_LONG_INT,MPI_SUM,E->parallel.world);
+          if(!global[0]) pices_fail(E,"ULVZ has no seeded particles; check grid and thickness");
+          if(E->parallel.me == 0)
+              fprintf(E->fp,"PICES_ULVZ_SEED thickness_km=%.17g top_radius_nd=%.17g C21_particles=%lld C24_particles=%lld\n",
+                      E->viscosity.ulvz_thickness_km,ulvz_top,global[0],global[1]);
       }
       break;
 

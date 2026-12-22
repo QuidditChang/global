@@ -91,6 +91,9 @@ struct VISC_OPT {
 
 
     int CDEPV;			/* compositional viscosity */
+    int cdepv_element;           /* PICES: 0 = XJ Q1, 1 = element fraction */
+    double ulvz_thickness_km;    /* fresh start only, carved from flavor 24 */
+    double ulvz_visc_min;        /* nondimensional, zero inherits global VMIN */
     float cdepv_ff[30];		/*  flavor factors */
 
     int PDEPV;			/* "plasticity" law parameters */

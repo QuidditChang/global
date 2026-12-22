@@ -308,6 +308,22 @@ static void read_general_checkpoint(struct All_variables *E, FILE *fp)
 }
 
 
+/* Only for one-based arrays. Keep the existing on-disk slot at index
+ * zero, but never put allocator residue in a PICES checkpoint or digest.
+ * Do not modify live fields or the zero-based velocity equation vector. */
+static void write_one_based(struct All_variables *E, FILE *fp,
+                            const void *values, size_t width, size_t n)
+{
+    static const unsigned char zero[sizeof(double)+sizeof(int)]={0};
+    if(!E->pices.enabled) {
+        fwrite(values,width,n+1,fp);
+        return;
+    }
+    if(width>sizeof(zero) || fwrite(zero,width,1,fp)!=1 ||
+       fwrite((const unsigned char *)values+width,width,n,fp)!=n)
+        pices_fail(E,"checkpoint array write failed");
+}
+
 static void tracer_checkpoint(struct All_variables *E, FILE *fp)
 {
     int m, i;
@@ -326,15 +342,12 @@ static void tracer_checkpoint(struct All_variables *E, FILE *fp)
      * and won't be used when read it. */
     for(m=1; m<=E->sphere.caps_per_proc; m++) {
         for(i=0; i<6; i++) {
-            fwrite(E->trace.basicq[m][i], sizeof(double),
-                   E->trace.ntracers[m]+1, fp);
+            write_one_based(E,fp,E->trace.basicq[m][i],sizeof(double),E->trace.ntracers[m]);
         }
         for(i=0; i<E->trace.number_of_extra_quantities; i++) {
-            fwrite(E->trace.extraq[m][i], sizeof(double),
-                   E->trace.ntracers[m]+1, fp);
+            write_one_based(E,fp,E->trace.extraq[m][i],sizeof(double),E->trace.ntracers[m]);
         }
-        fwrite(E->trace.ielement[m], sizeof(int),
-               E->trace.ntracers[m]+1, fp);
+        write_one_based(E,fp,E->trace.ielement[m],sizeof(int),E->trace.ntracers[m]);
     }
 
     return;
@@ -426,8 +439,7 @@ static void composition_checkpoint(struct All_variables *E, FILE *fp)
      * and won't be used when read it. */
     for(m=1; m<=E->sphere.caps_per_proc; m++) {
         for(i=0; i<E->composition.ncomp; i++)
-            fwrite(E->composition.comp_el[m][i], sizeof(double),
-                   E->lmesh.nel+1, fp);
+            write_one_based(E,fp,E->composition.comp_el[m][i],sizeof(double),E->lmesh.nel);
     }
 
     return;
@@ -483,8 +495,8 @@ static void energy_checkpoint(struct All_variables *E, FILE *fp)
     write_sentinel(fp);
 
     for(m=1; m<=E->sphere.caps_per_proc; m++) {
-        fwrite(E->T[m], sizeof(double), E->lmesh.nno+1, fp);
-        fwrite(E->Tdot[m], sizeof(double), E->lmesh.nno+1, fp);
+        write_one_based(E,fp,E->T[m],sizeof(double),E->lmesh.nno);
+        write_one_based(E,fp,E->Tdot[m],sizeof(double),E->lmesh.nno);
     }
 
     return;
@@ -522,7 +534,7 @@ static void momentum_checkpoint(struct All_variables *E, FILE *fp)
      * and won't be used when read it. */
     for(m=1; m<=E->sphere.caps_per_proc; m++) {
         /* Pressure at equation points */
-        fwrite(E->P[m], sizeof(double), E->lmesh.npno+1, fp);
+        write_one_based(E,fp,E->P[m],sizeof(double),E->lmesh.npno);
 
         /* velocity at equation points */
         fwrite(E->U[m], sizeof(double), E->lmesh.neq, fp);

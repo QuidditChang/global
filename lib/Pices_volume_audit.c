@@ -354,6 +354,9 @@ void pices_volume_audit_rebuilt(struct All_variables *E)
     }
     if(E->parallel.me==0)for(f=0;f<audit.nf;f++)if(audit.transitions[24*audit.nf+f] || audit.transitions[f*audit.nf+24])
         fprintf(stderr,"VOLUME_AUDIT_ANOMALY step=%d primordial_label_changed other_flavor=%d\n",audit.step,f);
+    if(E->parallel.me==0 && E->viscosity.ulvz_thickness_km>0)
+        for(f=0;f<audit.nf;f++)if(audit.transitions[21*audit.nf+f] || audit.transitions[f*audit.nf+21])
+            fprintf(stderr,"VOLUME_AUDIT_ANOMALY step=%d ulvz_label_changed other_flavor=%d\n",audit.step,f);
     audit.time=E->monitor.elapsed_time;audit.age=E->control.start_age-audit.time*E->data.scalet;
     if(audit.detail)detail_statistics(E);
     publish(E,"pending");audit.pending=1;
@@ -364,6 +367,10 @@ void pices_volume_audit_commit(struct All_variables *E)
     if(!audit.enabled || !audit.pending)return;
     publish(E,"accepted");audit.pending=0;audit.active=0;
     if(E->parallel.me==0) {
+        if(E->viscosity.ulvz_thickness_km>0)
+            fprintf(E->fp,"PICES_ULVZ_AUDIT step=%d status=accepted C21_particles=%lld C24_particles=%lld C21_volume_nd=%.17g C21_motion_delta_nd=%.17g C21_source_nd=%.17g C21_closure_nd=%.17g C21_C24_volume_nd=%.17g\n",
+                    audit.step,audit.nafter[21],audit.nafter[24],audit.after[21],audit.arrival[21]-audit.before[21],
+                    audit.source[21],audit.residual[21],audit.after[21]+audit.after[24]);
         fprintf(E->fp,"PICES_VOLUME_AUDIT step=%d status=accepted C24_volume_nd=%.17g C24_motion_delta_nd=%.17g C24_source_nd=%.17g C24_closure_nd=%.17g node_minus_element_nd=%.17g baseline_step=%d cumulative_local_seconds=%.9g element_fraction_bound_violation=%.17g node_fraction_bound_violation=%.17g\n",audit.step,audit.after[24],audit.arrival[24]-audit.before[24],audit.source[24],audit.residual[24],audit.node[24]-audit.after[24],audit.baseline_step,audit.seconds,audit.bounds_error[0],audit.bounds_error[1]);
         fflush(E->fp);
     }

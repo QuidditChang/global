@@ -190,6 +190,7 @@ PyObject * pyCitcom_Advection_diffusion_set_properties(PyObject *self, PyObject 
     }
     getFloatProperty(properties, "kT_exponent", E->control.kT_exponent, fp);
     getFloatProperty(properties, "kC_ratio", E->control.kC_ratio, fp);
+    getDoubleProperty(properties, "ulvz_k_W_mK", E->control.ulvz_k_W_mK, fp);
     getIntProperty(properties, "kC_primordial_flavor",
                    E->control.kC_primordial_flavor, fp);
     getFloatProperty(properties, "kd_mantle_thickness_km",
@@ -1120,17 +1121,33 @@ PyObject * pyCitcom_Visc_set_properties(PyObject *self, PyObject *args)
         getFloatProperty(properties, "sdepv_misfit", E->viscosity.sdepv_misfit, fp);
 
     getIntProperty(properties, "CDEPV", E->viscosity.CDEPV, fp);
+    getIntProperty(properties, "cdepv_element", E->viscosity.cdepv_element, fp);
+    getDoubleProperty(properties, "ulvz_thickness_km", E->viscosity.ulvz_thickness_km, fp);
+    getDoubleProperty(properties, "ulvz_visc_min", E->viscosity.ulvz_visc_min, fp);
     if(E->viscosity.CDEPV){	/* compositional viscosity */
         if(!E->control.tracer)
             myerror(E,"error: CDEPV requires tracers, but tracer is off");
         if(E->trace.nflavors > 30)
             myerror(E,"error: too many flavors for CDEPV");
-        /* read in flavor factors */
+        /* Reject a truncated or misindexed endmember table before taking logs. */
+        if (E->pices.enabled) {
+            PyObject *ff = PyObject_GetAttrString(properties, "cdepv_ff");
+            Py_ssize_t count;
+            if (!ff) return NULL;
+            count = PySequence_Size(ff);
+            Py_DECREF(ff);
+            if (count < 0) return NULL;
+            if (count != E->trace.nflavors)
+                myerror(E, "PICES cdepv_ff needs exactly one factor per flavor");
+        }
         getFloatVectorProperty(properties, "cdepv_ff",
                                E->viscosity.cdepv_ff, E->trace.nflavors, fp);
         /* and take the log because we're using a geometric avg */
-        for(i=0;i<E->trace.nflavors;i++)
+        for(i=0;i<E->trace.nflavors;i++) {
+            if(!isfinite(E->viscosity.cdepv_ff[i]) || E->viscosity.cdepv_ff[i]<=0)
+                myerror(E,"cdepv_ff factors must be positive and finite");
             E->viscosity.cdepv_ff[i] = log(E->viscosity.cdepv_ff[i]);
+        }
         E->composition.icompositional_rheology = E->viscosity.CDEPV;
     }
 

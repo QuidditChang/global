@@ -165,6 +165,9 @@ void initial_mesh_solver_setup(struct All_variables *E)
     set_sphere_harmonics (E);
 
     if(E->pices.enabled) pices_validate(E);
+    else if(E->viscosity.ulvz_thickness_km!=0 || E->viscosity.ulvz_visc_min!=0 ||
+            E->viscosity.cdepv_element || E->control.ulvz_k_W_mK!=0)
+        myerror(E,"ULVZ and cdepv_element require PICES");
     if(E->control.tracer) {
 	tracer_initial_settings(E);
 	//fprintf(stderr,"After tracer_initial_settings\n");

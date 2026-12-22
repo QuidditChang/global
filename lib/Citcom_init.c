@@ -59,6 +59,10 @@ struct All_variables* citcom_init(MPI_Comm *world)
   /* Parameter readers can log before output_init opens the rank log. */
   E->fp = stderr;
   memset(&E->pices, 0, sizeof(E->pices));
+  E->control.ulvz_k_W_mK = 0.0;
+  E->viscosity.ulvz_thickness_km = 0.0;
+  E->viscosity.ulvz_visc_min = 0.0;
+  E->viscosity.cdepv_element = 0;
   /* Reserved rheology switches have no reader in either input frontend.
    * PICES checkpoint validation still checks them; malloc is not zeroed. */
   E->viscosity.FREEZE = 0;

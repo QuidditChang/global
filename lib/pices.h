@@ -18,6 +18,7 @@ int pices_temperature_valid(struct All_variables *,double);
 void pices_consistent_project(struct All_variables *, const double *, double *, int);
 void pices_parameters(struct All_variables *);
 void pices_validate(struct All_variables *);
+int pices_ulvz_sample_step(struct All_variables *);
 void pices_initialize(struct All_variables *);
 void pices_advance(struct All_variables *);
 void pices_limit_timestep(struct All_variables *);

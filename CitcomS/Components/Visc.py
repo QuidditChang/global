@@ -50,7 +50,7 @@ class Visc(CitcomComponent):
         inv.pdepv_a = map(float, inv.pdepv_a)
         inv.pdepv_b = map(float, inv.pdepv_b)
         inv.pdepv_y = map(float, inv.pdepv_y)
-        inv.cdepv_ff = map(float, inv.cdepv_ff)
+        inv.cdepv_ff = list(map(float, inv.cdepv_ff))
 
         # These are four depth segments, independent of num_mat. Only the
         # correction selected by rheol participates in the reference profile.
@@ -127,6 +127,9 @@ class Visc(CitcomComponent):
 
         CDEPV = pyre.inventory.bool("CDEPV", default=False)
         cdepv_ff= pyre.inventory.list("cdepv_ff", default=[1])
+        cdepv_element = pyre.inventory.bool("cdepv_element", default=False)
+        ulvz_thickness_km = pyre.inventory.float("ulvz_thickness_km", default=0.0)
+        ulvz_visc_min = pyre.inventory.float("ulvz_visc_min", default=0.0)
 
         low_visc_channel = pyre.inventory.bool("low_visc_channel", default=False)
         low_visc_wedge = pyre.inventory.bool("low_visc_wedge", default=False)

@@ -207,6 +207,8 @@ void pices_composition_volume_transition(struct All_variables *E,int cap,int par
     if(old_flavor<0 || old_flavor>=VF || new_flavor<0 || new_flavor>=VF)
         pices_fail(E,"invalid weighted flavor transition");
     if(old_flavor==24 || new_flavor==24)pices_fail(E,"primordial flavor changed in volume experiment");
+    if(E->viscosity.ulvz_thickness_km>0 && (old_flavor==21 || new_flavor==21))
+        pices_fail(E,"C21 ULVZ flavor changed in volume experiment");
     w=pices_composition_volume_weight(E,cap,particle);
     volume_state.local_source[old_flavor]-=w;volume_state.local_source[new_flavor]+=w;
 }
@@ -464,6 +466,9 @@ void pices_composition_volume_commit(struct All_variables *E)
     write_rows(E,"accepted");volume_state.pending=0;
     if(!E->parallel.me) {
         struct Pices_volume_summary *s=&volume_state.last;
+        if(E->viscosity.ulvz_thickness_km>0)
+            fprintf(E->fp,"PICES_ULVZ_CONSERVE step=%d C21_target=%.17g C21_corrected=%.17g C21_source=%.17g C24_source=%.17g\n",
+                    s->step,s->target[21],s->corrected[21],E->pices.volume_source[21],E->pices.volume_source[24]);
         fprintf(E->fp,"PICES_VOLUME_CONSERVE step=%d mode=%d feasible=%d iterations=%d hops=%d C24_target=%.17g C24_corrected=%.17g minimum_transfer=%.17g row_error=%.17g species_error=%.17g reason=%s\n",s->step,E->pices.volume_mode,s->feasible,s->iterations,s->hops,s->target[24],s->corrected[24],s->minimum_transfer_nd,s->row_error,s->species_error,s->reason);fflush(E->fp);
     }
 }
