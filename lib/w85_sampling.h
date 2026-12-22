@@ -33,12 +33,12 @@ static void w85_sample_begin(struct All_variables *E)
     for(j=0;j<64;j++){t=MPI_Wtime();w85_sample.clock+=MPI_Wtime()-t;}
     w85_sample.clock/=64;
 }
-static void w85_replay(struct All_variables *E,int e,const struct Shape_function_dx *dx,
-    double *ir,double *tg,double *rho,double *cp,int source)
+static void w85_replay(struct All_variables *E,int e,const struct Shape_function_dA *omega,
+    double rtf[4][9],const double *field,double *tg,int source)
 {
     int g;
     volatile double sink=0.0;
-    double t,depth,cap,pressure,f[PHASE_TRANSITIONS],v=0;
+    double t,depth,v=0;
     t=MPI_Wtime();
     depth=(1.-.5*(E->sx[1][3][E->ien[1][e].node[1]]+
                    E->sx[1][3][E->ien[1][e].node[5]]))*E->data.radius_km*1.e3;
@@ -53,17 +53,18 @@ static void w85_replay(struct All_variables *E,int e,const struct Shape_function
     w85_sample.kT+=MPI_Wtime()-t;
     if(E->pices.eba) {
         t=MPI_Wtime();v=0;
-        for(g=1;g<=8;g++){
-            phase_coefficients(E,e,g,dx,ir[g],tg[g],rho[g],cp[g],&cap,source?&pressure:NULL,f);
-            v+=cap+(source?pressure:0.);
+        for(g=1;g<=W70_NQ;g++){
+            struct W70HeatPoint gp;
+            w70_eval_heat(E,e,g,omega,rtf,field,&gp,source);
+            v+=gp.capacity+gp.pressure;
         }
         sink=v;
         w85_sample.phase+=MPI_Wtime()-t;
     }
     (void)sink;
 }
-static inline void w85_transport(struct All_variables *E,int e,const struct Shape_function_dx *dx,
-    double *ir,double *tg,double *rho,double *cp,double *k,double *kap,int source)
+static inline void w85_transport(struct All_variables *E,int e,const struct Shape_function_dA *omega,
+    double rtf[4][9],const double *field,double *tg,double *rho,double *cp,double *k,double *kap,int source)
 {
     double start=0;
     int chosen=pt_active && (e-1)%127==w85_sample.offset;
@@ -73,7 +74,7 @@ static inline void w85_transport(struct All_variables *E,int e,const struct Shap
     if(chosen) {
         w85_sample.transport+=MPI_Wtime()-start;
         w85_sample.sampled++;
-        PT_CALL("micro_replay",w85_replay(E,e,dx,ir,tg,rho,cp,source));
+        PT_CALL("micro_replay",w85_replay(E,e,omega,rtf,field,tg,source));
     }
 }
 static void w85_sample_end(struct All_variables *E)

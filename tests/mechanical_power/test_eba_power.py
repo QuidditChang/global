@@ -31,7 +31,8 @@ class MechanicalPowerTest(unittest.TestCase):
         element = (ROOT/'lib/Element_calculations.c').read_text()
         profile = (ROOT/'lib/Profile_output.c').read_text()
         phase = (ROOT/'lib/Phase_change.c').read_text()
-        sources = ['#include "fixture.h"', function((ROOT/'lib/Global_operations.c').read_text(), 'double global_vdot(E,A,B,lev)')]
+        sources = ['#include "fixture.h"', '#include "w85_stokes.h"', '#include "pices_gp4.h"',
+                   function((ROOT/'lib/Global_operations.c').read_text(), 'double global_vdot(E,A,B,lev)')]
         sources += [function(phase, 'int phase_change_count('),
                     function(phase, 'double phase_change_density_fraction(')]
         for signature in ['static double **allocate_nodal_field(',
@@ -105,6 +106,33 @@ class MechanicalPowerTest(unittest.TestCase):
         self.assertAlmostEqual(float(a['mechanical_Wphase_pPv_shell_integral'].sum()),
                                float(a['mechanical_Wphase_pPv']),places=11)
 
+    def test_gp4_force_work_and_nodal_background(self):
+        # Three independent loads enter get_elt_f in addition to the nodal
+        # thermal, chemical and optional pPv background. Di/Atemp = 1/2.
+        unit_work = 0.5 * sum((2*i-23)*(0.2+i*0.01) for i in range(24)) / 256
+        for legacy, gp4 in ((0, 11), (10, 12)):
+            with self.subTest(gp4=gp4):
+                baseline, _ = self.run_case(legacy)
+                data, _ = self.run_case(gp4)
+                for key in ('mechanical_Wthermal', 'mechanical_Wchemical'):
+                    self.assertAlmostEqual(float(data[key]), float(baseline[key]), places=12)
+                expected = 0.0
+                for k, phase in enumerate(('410', '520', '660'), 1):
+                    key = 'mechanical_Wphase_' + phase
+                    self.assertAlmostEqual(float(data[key]), k*unit_work, places=12)
+                    self.assertAlmostEqual(float(data[key+'_shell_integral'].sum()),
+                                           k*unit_work, places=12)
+                    expected += k*unit_work
+                key = 'mechanical_Wphase_pPv'
+                if gp4 == 12:
+                    self.assertAlmostEqual(float(data[key]), float(baseline[key]), places=12)
+                    expected += float(baseline[key])
+                else:
+                    self.assertNotIn(key, data.files)
+                self.assertAlmostEqual(float(data['mechanical_Wphase_total']), expected, places=12)
+                self.assertAlmostEqual(float(data['mechanical_Rbody_split']), 0, places=11)
+                self.assertAlmostEqual(float(data['mechanical_Roperator']), 0, places=11)
+
     def test_free_dof_residual_is_visible(self):
         a,_=self.run_case(1)
         self.assertGreater(abs(float(a['mechanical_Roperator'])),1e-6)
@@ -126,11 +154,13 @@ class MechanicalPowerTest(unittest.TestCase):
                 -a['mechanical_Pother_aug_correction']),places=11)
 
     def test_two_rank_shared_node_ownership(self):
-        serial,_=self.run_case(8)
-        expected={k:serial[k].copy() for k in serial.files}
-        parallel,_=self.run_case(8,ranks=2)
-        for k in expected:
-            np.testing.assert_allclose(parallel[k],expected[k],rtol=1e-12,atol=1e-12,err_msg=k)
+        for mode in (8, 12):
+            with self.subTest(mode=mode):
+                serial,_=self.run_case(mode)
+                expected={k:serial[k].copy() for k in serial.files}
+                parallel,_=self.run_case(mode,ranks=2)
+                for k in expected:
+                    np.testing.assert_allclose(parallel[k],expected[k],rtol=1e-12,atol=1e-12,err_msg=k)
 
     def test_missing_snapshot_is_not_zero_power(self):
         a,_=self.run_case(2)

@@ -116,7 +116,7 @@ static void w85_phase_columns(struct All_variables *E,const double *t,
     }
     MPI_Reduce(data,all,count*nz*NF,MPI_DOUBLE,MPI_SUM,0,E->parallel.world);
     if (E->parallel.me==0) {
-        fprintf(E->fp,"W85_PHASE_COLUMNS step=%d stage=%s visit=%d ncol=%d nz=%d nphase=%d ds_nd=%.17g R_km=%.17g Ttop_nd=%.17g scale_K=%.17g\n",
+        fprintf(E->fp,"W85_PHASE_COLUMNS step=%d stage=%s w70_order=4 visit=%d ncol=%d nz=%d nphase=%d ds_nd=%.17g R_km=%.17g Ttop_nd=%.17g scale_K=%.17g\n",
             E->monitor.solution_cycles,stage,visit,count,nz,nphase,ds,
             E->data.radius_km,E->control.surface_temp,E->data.ref_temperature);
         for (j=0;j<nphase;j++) {
@@ -169,33 +169,37 @@ static void w85_phase_accept(struct All_variables *E,const double *old,
     if (++h->accepted==1) w85_phase_columns(E,old,g,ds,1);
     for (e=1;e<=E->lmesh.nel;e++) {
         get_global_shape_fn(E,e,&GN,&dx,&omega,0,1,rtf,E->mesh.levmax,1);
+        /* Sensible storage uses the unchanged 2 x 2 x 2 base mass. */
         for (q=1;q<=8;q++) {
-            int idx=e*8+q-1,active[PHASE_TRANSITIONS]={0};
-            double vol=omega.vpt[q]*g_point[q].weight[2];
-            double z=E->sphere.ro-1/rtf[3][q],t=0,tnew=0,delta=0,ur=0;
-            double rg=0,drg=0,rho=0,cp=0,capacity;
+            double rho=0.,cp=0.,delta=0.;
             for (a=1;a<=8;a++) {
                 int n=E->ien[1][e].node[a],k=(n-1)%E->lmesh.noz+1;
                 double N=E->N.vpt[GNVINDEX(a,q)];
-                double prod=E->refstate.rho[k]*E->refstate.gravity[k];
-                t+=N*old[n]; tnew+=N*g[n];delta+=N*(g[n]-old[n]);
-                ur+=N*E->sphere.cap[1].V[3][n];
-                rho+=N*E->refstate.rho[k];cp+=N*E->refstate.heat_capacity[k];
-                rg+=N*prod;drg+=prod*dx.vpt[GNVXINDEX(2,a,q)];
+                rho+=N*E->refstate.rho[k];
+                cp+=N*E->refstate.heat_capacity[k];
+                delta+=N*(g[n]-old[n]);
             }
-            capacity=rho*cp;
-            h->sensible+=vol*capacity*delta;
+            h->sensible+=omega.vpt[q]*g_point[q].weight[2]*rho*cp*delta;
+        }
+        /* Replay only accepted substeps. Accumulate individual phase
+         * contributions before comparing to the assembled nodal ledger. */
+        for (q=1;q<=16;q++) {
+            struct W70HeatPoint frozen,after;
+            int active[PHASE_TRANSITIONS]={0};
+            double delta=0.,vol,capacity;
+            w70_heat_point(E,e,q,&omega,rtf,old,&frozen);
+            w70_heat_point(E,e,q,&omega,rtf,g,&after);
+            vol=frozen.vol;
+            capacity=frozen.rho*frozen.cp;
+            for (a=1;a<=8;a++) {
+                int n=E->ien[1][e].node[a];
+                delta+=frozen.N[a]*(g[n]-old[n]);
+            }
             h->vol_dt+=ds*vol;
             for (j=0;j<nphase;j++) {
-                const struct Phase_transition *p=&E->control.phase[j];
-                double arg,x,dT,dr,xnew,tmp1,tmp2,c,pressure;
-                double coeff=rho*(t+E->control.surface_temp)*phase_change_entropy(E,j);
-                phase_change_state(p,z,t,1,rg,drg,&arg,&x,&dT,&dr);
-                phase_change_state(p,z,tnew,1,rg,drg,&arg,&xnew,&tmp1,&tmp2);
-                h->dx[j]=fmax(h->dx[j],fabs(xnew-x));
+                double x=frozen.X[j],c=frozen.C[j],pressure=frozen.P[j];
+                h->dx[j]=fmax(h->dx[j],fabs(after.X[j]-x));
                 active[j]=(x>=.1 && x<=.9);
-                c=coeff*dT;
-                pressure=-coeff*dr*ur;
                 capacity+=c;
                 h->sums[j][W85_PRESS]+=vol*pressure*ds;
                 h->sums[j][W85_CAP]+=vol*c*delta;
@@ -206,7 +210,7 @@ static void w85_phase_accept(struct All_variables *E,const double *old,
             h->overlap[0]+=vol*ds*(active[0]&&active[1]);
             h->overlap[1]+=vol*ds*(active[1]&&active[2]);
             h->capmin=fmin(h->capmin,capacity);
-            h->caperr=fmax(h->caperr,fabs(capacity-E->pices.gp_capacity[idx]));
+            h->caperr=fmax(h->caperr,fabs(capacity-E->pices.gp_capacity[e*16+q-1]));
         }
     }
 }
@@ -218,6 +222,9 @@ static void w85_phase_finish(struct All_variables *E,const double *ledger)
     double stats[4],global[4],local[PHASE_TRANSITIONS+2],p=0,c=0;
     int j;
     if (!h->enabled) return;
+    if (!E->parallel.me)
+        fprintf(E->fp,"W70_PHASE_RULE step=%d phase_radial=4 sensible_radial=2 buoy_cache=nodal_proxy\n",
+                E->monitor.solution_cycles);
     stats[0]=h->sensible;stats[1]=h->vol_dt;
     stats[2]=h->overlap[0];stats[3]=h->overlap[1];
     for(j=0;j<PHASE_TRANSITIONS;j++) local[j]=h->dx[j];
@@ -257,7 +264,9 @@ static void w85_buoy_begin(struct All_variables *E,double **buoy)
     memcpy(w85_frozen+1,buoy[1]+1,E->lmesh.nno*sizeof(double));
 }
 
-/* Compare the actual de-meaned field against an independent reconstruction
+/* W85_PHASE_BUOY is the nodal proxy. W70_MOMENTUM identifies the
+ * directly integrated phase contributions used for Stokes assembly.
+ * Compare the actual de-meaned field against an independent reconstruction
  * of the pre-phase input and each cached nodal phase. Diagnostic node RMS
  * includes rank-boundary duplicates; use max residual to check closure. */
 static void w85_buoy_end(struct All_variables *E,double **buoy)

@@ -115,7 +115,10 @@ def compare(meta, params, col, a):
             common['node_force_max_error_nd'] = abs(bn-a[:,10+2*j]).max()
         else:
             common.update(node_X_max_error='',node_force_max_error_nd='')
-        native, check, high = [integrals(meta,a,j,p,q) for q in (2,32,64)]
+        order = int(meta.get('w70_order', 2))
+        if j == 3 and meta['stage'] == 'buoy':
+            order = 2  # Density-only pPv still uses the cached nodal force.
+        native, check, high = [integrals(meta,a,j,p,q) for q in (order,32,64)]
         for name, (hi, norm) in high.items():
             lo = native[name][0]
             delta = lo-hi

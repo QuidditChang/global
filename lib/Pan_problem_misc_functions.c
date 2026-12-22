@@ -52,6 +52,8 @@
 #include "parallel_related.h"
 #include "w85_phase.h"
 #include "w85_stokes.h"
+#include "pices_gp4.h"
+#include "momentum.h"
 
 void calc_cbase_at_tp(float , float , float *);
 void rtp2xyz(float , float , float, float *);
@@ -212,7 +214,9 @@ void get_buoyancy(struct All_variables *E, double **buoy)
     w85_buoy_begin(E,buoy);
     w85_st_pop();
     w85_st_push("phase_buoyancy");
+    if(pices_gp4_active(E)) w70_begin(E,buoy);
     phase_change_apply(E, buoy);
+    if(pices_gp4_active(E)) w70_assemble(E);
     w85_st_pop();
 
     /* convert density to buoyancy */

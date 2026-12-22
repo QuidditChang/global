@@ -311,7 +311,7 @@ static void w85_res_ta(struct All_variables *E,const double *before,
     }
 }
 
-/* Called only after the trial loop has accepted ds and restored frozen mass. */
+/* Called after accepting ds. Trial checks leave the frozen mass in place. */
 static void w85_res_heat(struct All_variables *E,const double *old,const double *g,
                          const double *rhs,double ds)
 {

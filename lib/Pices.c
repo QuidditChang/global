@@ -23,6 +23,7 @@ void thermal_heat_sources(struct All_variables *, int, double *, double *, doubl
 
 void temperatures_conform_bcs(struct All_variables *);
 void get_global_shape_fn();
+#include "heat_gp4.h"
 #define W85_PHASE_HEAT_HOOKS
 #include "w85_phase.h"
 #undef W85_PHASE_HEAT_HOOKS
@@ -248,72 +249,18 @@ static void phase_coefficients(struct All_variables *E,int e,int g,
 
 #include "w85_sampling.h"
 
-/* P1 caches matrices; P3 rebuilds them from each frozen heat-stage field.
- * The accumulated element absolute row sums bound the assembled |A| rows:
- * shared physical elements occur once; opposite-signed entries may cancel
- * after assembly, so this bound is conservative rather than an equality. */
-static void assemble_timed_impl(struct All_variables *E,const double *field)
+/* The PICES mesh and the benchmark length scale are fixed for a run.
+ * A fresh start and a same-partition restore both allocate their own cache.
+ * The subgrid scale never changes the physical edges used by the CFL. */
+static void cache_heat_geometry(struct All_variables *E)
 {
-    struct Shape_function GN;
-    struct Shape_function_dx dx;
-    struct Shape_function_dA omega;
-    double rtf[4][9],tg[9],rho[9],cp[9],k[9],kap[9],grad[9][3];
-    double lo[3]={DBL_MAX,DBL_MAX,DBL_MAX},hi[3]={0,0,0};
-    double bound=0,edge=DBL_MAX;
+    struct PICES_STATE *p=&E->pices;
+    double edge=DBL_MAX,scale=p5_length_scale();
+    int e,d,q,a;
     static const int edges[3][4][2]={{{1,2},{4,3},{5,6},{8,7}},
                                    {{1,4},{2,3},{5,8},{6,7}},
                                    {{1,5},{2,6},{3,7},{4,8}}};
-    int e,a,b,g,d,q,n;
-    struct PICES_STATE *p=&E->pices;
-    if(!p->K) {
-        p->K=array(E,(E->lmesh.nel+1)*64);
-        p->emass=array(E,(E->lmesh.nel+1)*8);
-        p->mass=array(E,E->lmesh.nno+1); p->rate=array(E,E->lmesh.nno+1);
-        p->cfl_edge=array(E,E->lmesh.nel+1);
-        p->length=array(E,E->lmesh.nel+1);p->ekappa=array(E,E->lmesh.nel+1);
-        p->gp_capacity=array(E,(E->lmesh.nel+1)*8);
-        p->gp_k=array(E,(E->lmesh.nel+1)*8);
-        p->gp_fraction=array(E,(E->lmesh.nel+1)*8*PHASE_TRANSITIONS);
-    }
-    if(p->p4) {
-        if(!p->heat_residual)p->heat_residual=array(E,(E->lmesh.nel+1)*8);
-        if(!p->element_source)p->element_source=array(E,(E->lmesh.nel+1)*8);
-    }
-    memset(p->K,0,(E->lmesh.nel+1)*64*sizeof(double));
-    memset(p->emass,0,(E->lmesh.nel+1)*8*sizeof(double));
-    memset(p->mass,0,(E->lmesh.nno+1)*sizeof(double));
-    memset(p->rate,0,(E->lmesh.nno+1)*sizeof(double));
     for(e=1;e<=E->lmesh.nel;e++) {
-        double *ke=p->K+e*64;
-        p->ekappa[e]=0;
-        get_global_shape_fn(E,e,&GN,&dx,&omega,0,1,rtf,E->mesh.levmax,1);
-        for(g=1;g<=8;g++) {
-            tg[g]=0;
-            for(a=1;a<=8;a++) tg[g]+=E->N.vpt[GNVINDEX(a,g)]*field[E->ien[1][e].node[a]];
-        }
-        w85_transport(E,e,&dx,rtf[3],tg,rho,cp,k,kap,0);
-        for(g=1;g<=8;g++) {
-            double w=omega.vpt[g]*g_point[g].weight[2];
-            double props[3]={rho[g],cp[g],k[g]};
-            double capacity=rho[g]*cp[g],pressure; int idx=e*8+g-1;
-            if(p->eba) phase_coefficients(E,e,g,&dx,rtf[3][g],tg[g],rho[g],cp[g],&capacity,NULL,p->gp_fraction+idx*PHASE_TRANSITIONS);
-            if(!(k[g]>0) || !isfinite(capacity) || !(capacity>0))
-                pices_fail(E,"nonpositive conductivity/effective capacity");
-            p->gp_capacity[idx]=capacity;p->gp_k[idx]=k[g];
-            if(!p->no_diffusion && k[g]/capacity>p->ekappa[e]) p->ekappa[e]=k[g]/capacity;
-            if(!(w>0) || !isfinite(w)) pices_fail(E,"nonpositive element quadrature");
-            for(d=0;d<3;d++) { if(props[d]<lo[d]) lo[d]=props[d]; if(props[d]>hi[d]) hi[d]=props[d]; }
-            if(p->no_diffusion) k[g]=0;
-            for(a=1;a<=8;a++) {
-                double mass=p->eba ? w*capacity*E->N.vpt[GNVINDEX(a,g)] : w*rho[g]*cp[g]*E->N.vpt[GNVINDEX(a,g)];
-                n=E->ien[1][e].node[a]; p->mass[n]+=mass; p->emass[e*8+a-1]+=mass;
-                grad[a][0]=dx.vpt[GNVXINDEX(0,a,g)]*rtf[3][g];
-                grad[a][1]=dx.vpt[GNVXINDEX(1,a,g)]*rtf[3][g]/sin(rtf[1][g]);
-                grad[a][2]=dx.vpt[GNVXINDEX(2,a,g)];
-            }
-            for(a=1;a<=8;a++) for(b=1;b<=8;b++)
-                for(d=0;d<3;d++) ke[(a-1)*8+b-1]+=w*k[g]*grad[a][d]*grad[b][d];
-        }
         p->cfl_edge[e]=DBL_MAX;
         p->length[e]=DBL_MAX;
         for(d=0;d<3;d++) {
@@ -328,9 +275,188 @@ static void assemble_timed_impl(struct All_variables *E,const double *field)
             }
             if(sqrt(rms)<p->length[e]) p->length[e]=sqrt(rms);
         }
-        if(p5_length_scale()!=1)p->length[e]*=p5_length_scale();
-        for(a=1;a<=8;a++) for(b=1;b<=8;b++) p->rate[E->ien[1][e].node[a]]+=fabs(ke[(a-1)*8+b-1]);
+        if(scale!=1)p->length[e]*=scale;
     }
+    p->min_edge=reduce(E,edge,MPI_MIN);
+}
+
+enum heat_pass { HEAT_OPERATOR, HEAT_REBASE, HEAT_TRIAL };
+
+struct heat_trial {
+    double capacity_ratio, k_ratio, phase_ratio;
+    int capacity_gp, k_gp;
+};
+
+/* Compare one candidate point with the frozen point. Density-only pPv
+ * contributes to buoyancy but must not shorten the thermal substep. */
+static double phase_fraction_change(struct All_variables *E,const double *current,
+                                    const double *previous,int gp)
+{
+    int j;
+    double change=0.0;
+    for(j=0;j<phase_change_count(E);j++)
+        if(phase_change_thermal_active(E,j))
+            change=fmax(change,fabs(current[j]-previous[gp*PHASE_TRANSITIONS+j])/.05);
+    return change;
+}
+
+static void check_phase_trial(struct All_variables *E,struct heat_trial *trial,int gp,
+                           double capacity,const double *fractions)
+{
+    const struct PICES_STATE *p=&E->pices;
+    double dc=fabs(capacity/p->gp_capacity[gp]-1)/.1;
+    double dx=phase_fraction_change(E,fractions,p->gp_fraction,gp);
+    if(dc>trial->capacity_ratio) {trial->capacity_ratio=dc;trial->capacity_gp=gp;}
+    trial->phase_ratio=fmax(trial->phase_ratio,dx);
+}
+
+/* P1 caches matrices. EBA directly evaluates the frozen operator action.
+ * The accumulated element absolute row sums bound the assembled |A| rows:
+ * shared physical elements occur once; opposite-signed entries may cancel
+ * after assembly, so this bound is conservative rather than an equality. */
+#include "direct_heat.h"
+
+static void integrate_heat(struct All_variables *E,const double *field,
+                           enum heat_pass pass,struct heat_trial *trial,
+                           struct direct_load *load)
+{
+    struct Shape_function GN;
+    struct Shape_function_dx dx;
+    struct Shape_function_dA omega;
+    double rtf[4][9],tg[9],rho[9],cp[9],k[9],kap[9],grad[9][3];
+    double lo[3]={DBL_MAX,DBL_MAX,DBL_MAX},hi[3]={0,0,0};
+    double bound=0,local_fraction[PHASE_TRANSITIONS];
+    int e,a,b,g,d,n;
+    const int full=pass==HEAT_OPERATOR;
+    struct PICES_STATE *p=&E->pices;
+    if(!full && (!p->eba || !p->mass || (pass==HEAT_TRIAL && !trial)))
+        pices_fail(E,"invalid EBA heat quadrature state");
+    if(full) {
+        if(!load && p->K) memset(p->K,0,(E->lmesh.nel+1)*64*sizeof(double));
+        memset(p->mass,0,(E->lmesh.nno+1)*sizeof(double));
+        memset(p->rate,0,(E->lmesh.nno+1)*sizeof(double));
+    }
+    if(pass!=HEAT_TRIAL)memset(p->emass,0,(E->lmesh.nel+1)*8*sizeof(double));
+    for(e=1;e<=E->lmesh.nel;e++) {
+        double scratch[64], t[9], diffusion[9]={0}, upper[9]={0}, internal=0;
+        double *ke=p->K ? p->K+e*64 : scratch;
+        if(full && !load && !p->K) memset(scratch,0,sizeof(scratch));
+        if(load) {
+            int z=(e-1)%E->lmesh.elz+1;
+            internal=.5*(E->refstate.rho[z]+E->refstate.rho[z+1])*composition_heating(E,1,e);
+            for(a=1;a<=8;a++) t[a]=field[E->ien[1][e].node[a]];
+        }
+        if(full)p->ekappa[e]=0;
+        get_global_shape_fn(E,e,&GN,&dx,&omega,0,1,rtf,E->mesh.levmax,1);
+        for(g=1;g<=8;g++) {
+            tg[g]=0;
+            for(a=1;a<=8;a++) tg[g]+=E->N.vpt[GNVINDEX(a,g)]*field[E->ien[1][e].node[a]];
+        }
+        w85_transport(E,e,&omega,rtf,field,tg,rho,cp,k,kap,load!=NULL);
+        for(g=1;g<=8;g++) {
+            double w=omega.vpt[g]*g_point[g].weight[2];
+            double props[3]={rho[g],cp[g],k[g]};
+            double capacity=rho[g]*cp[g];
+            int idx=e*8+g-1;
+            /* GP2 phase capacity enters subgrid diffusivity only. */
+            if(full && p->eba)
+                phase_coefficients(E,e,g,&dx,rtf[3][g],tg[g],rho[g],cp[g],&capacity,NULL,local_fraction);
+            if(!isfinite(k[g]) || !(k[g]>0) || !isfinite(capacity) || !(capacity>0))
+                pices_fail(E,"nonpositive conductivity/effective capacity");
+            if(!isfinite(w) || !(w>0)) pices_fail(E,"nonpositive element quadrature");
+            if(pass==HEAT_TRIAL) {
+                double dk=fabs(k[g]/p->gp_k[idx]-1)/.1;
+                if(dk>trial->k_ratio) {trial->k_ratio=dk;trial->k_gp=idx;}
+                continue;
+            }
+            /* Rebase the element ledger without building a nodal operator.
+             * The step-entry reservoir also needs k on the current field. */
+            p->gp_k[idx]=k[g];
+            if(!full) {
+                for(a=1;a<=8;a++) {
+                    double mass=w*rho[g]*cp[g]*E->N.vpt[GNVINDEX(a,g)];
+                    p->emass[e*8+a-1]+=mass;
+                }
+                continue;
+            }
+            if(!p->no_diffusion && k[g]/capacity>p->ekappa[e]) p->ekappa[e]=k[g]/capacity;
+            for(d=0;d<3;d++) { if(props[d]<lo[d]) lo[d]=props[d]; if(props[d]>hi[d]) hi[d]=props[d]; }
+            if(p->no_diffusion) k[g]=0;
+            for(a=1;a<=8;a++) {
+                double mass=w*rho[g]*cp[g]*E->N.vpt[GNVINDEX(a,g)];
+                n=E->ien[1][e].node[a]; p->mass[n]+=mass; p->emass[e*8+a-1]+=mass;
+                grad[a][0]=dx.vpt[GNVXINDEX(0,a,g)]*rtf[3][g];
+                grad[a][1]=dx.vpt[GNVXINDEX(1,a,g)]*rtf[3][g]/sin(rtf[1][g]);
+                grad[a][2]=dx.vpt[GNVXINDEX(2,a,g)];
+            }
+            if(load) {
+                direct_source(E,load,e,g,w,internal);
+                if(!p->no_diffusion) direct_gradient(grad,t,w*k[g],diffusion,upper);
+            } else {
+                for(a=1;a<=8;a++) for(b=1;b<=8;b++)
+                    for(d=0;d<3;d++) ke[(a-1)*8+b-1]+=w*k[g]*grad[a][d]*grad[b][d];
+            }
+        }
+        if(p->eba) {
+            int q,j;
+            for(q=1;q<=W70_NQ;q++) {
+                struct W70HeatPoint gp;
+                const int idx=e*W70_NQ+q-1;
+                double extra=0.;
+                w70_eval_heat(E,e,q,&omega,rtf,field,&gp,load!=NULL);
+                if(pass==HEAT_TRIAL) {
+                    check_phase_trial(E,trial,idx,gp.capacity,gp.X);
+                    continue;
+                }
+                if(full) {
+                    p->gp_capacity[idx]=gp.capacity;
+                    for(j=0;j<PHASE_TRANSITIONS;j++)
+                        p->gp_fraction[idx*PHASE_TRANSITIONS+j]=gp.X[j];
+                }
+                for(j=0;j<PHASE_TRANSITIONS;j++) extra+=gp.C[j];
+                for(a=1;a<=8;a++) {
+                    const double m=gp.vol*gp.N[a]*extra;
+                    p->emass[e*8+a-1]+=m;
+                    if(full) p->mass[E->ien[1][e].node[a]]+=m;
+                }
+                if(load) {
+                    const double input=gp.vol*gp.pressure;
+                    diagnostics.trial[e*PD_NQ+PD_PHASE]-=input;
+                    load->totals[3]+=input;
+                    for(a=1;a<=8;a++) {
+                        const double term=input*gp.N[a];
+                        load->rhs[E->ien[1][e].node[a]]+=term;
+                        if(p->p4) p->element_source[e*8+a-1]+=term;
+                    }
+                }
+            }
+        }
+        if(load) {
+#ifdef DIRECT_AUDIT
+            direct_check_element(E,load,e,t,diffusion,upper);
+#endif
+            for(a=1;a<=8;a++) {
+                n=E->ien[1][e].node[a];
+                p->rate[n]+=upper[a];
+                load->rhs[n]-=diffusion[a];
+                /* Store the full local load, before any MPI exchange. */
+                if(p->p4) p->element_source[e*8+a-1]-=diffusion[a];
+            }
+        } else if(full) {
+            for(a=1;a<=8;a++) for(b=1;b<=8;b++)
+                p->rate[E->ien[1][e].node[a]]+=fabs(ke[(a-1)*8+b-1]);
+        }
+    }
+    if(load && E->parallel.me==0) {
+        static int announced=0;
+        if(!announced) {
+            fprintf(E->fp,"W70_HEAT phase=410,520,660 rule=2x2x4 pressure=16 latent_mass=16 capacity_check=16 delta_X_check=16 sensible=8 k=8 pPv_entropy=%.17g\n",
+                    E->control.pPv_enabled?phase_change_entropy(E,pPv_PHASE_INDEX):0.);
+            fprintf(E->fp,"W70_P4_DIRECT phase_points=%d transport_points=8 source=single_pass\n",W70_NQ);
+            fflush(E->fp);announced=1;
+        }
+    }
+    if(!full)return;
     for(d=0;d<3;d++) {
         lo[d]=reduce(E,lo[d],MPI_MIN); hi[d]=reduce(E,hi[d],MPI_MAX);
         if(!isfinite(hi[d]) || hi[d]<=0 || (!p->eba && fabs(hi[d]-lo[d])>1e-10*hi[d]))
@@ -340,22 +466,49 @@ static void assemble_timed_impl(struct All_variables *E,const double *field)
     exchange(E,p->mass); exchange(E,p->rate);
     for(n=1;n<=E->lmesh.nno;n++) {
         if(!(p->mass[n]>0) || !isfinite(p->mass[n])) pices_fail(E,"nonpositive lumped capacity");
+        if(!isfinite(p->rate[n])) pices_fail(E,"invalid diffusion row bound");
         if(!fixed(E,n) && p->rate[n]/p->mass[n]>bound) bound=p->rate[n]/p->mass[n];
     }
     bound=reduce(E,bound,MPI_MAX);
     if(!isfinite(bound)) pices_fail(E,"nonfinite diffusion stability bound");
     p->dt_heat=bound>0 ? .8/bound : DBL_MAX;
-    p->min_edge=reduce(E,edge,MPI_MIN);
+}
+
+static void heat_quadrature(struct All_variables *E,const double *field,
+                            enum heat_pass pass,struct heat_trial *trial)
+{
+    integrate_heat(E,field,pass,trial,NULL);
 }
 
 static void assemble(struct All_variables *E,const double *field)
 {
- pt_push("assemble");
- assemble_timed_impl(E,field);
- pt_pop();
+    struct PICES_STATE *p=&E->pices;
+    pt_push("assemble");
+    if(!p->mass) {
+#ifdef DIRECT_AUDIT
+        p->K=array(E,(E->lmesh.nel+1)*64);
+#else
+        if(!p->eba) p->K=array(E,(E->lmesh.nel+1)*64);
+#endif
+        p->emass=array(E,(E->lmesh.nel+1)*8);
+        p->mass=array(E,E->lmesh.nno+1); p->rate=array(E,E->lmesh.nno+1);
+        p->cfl_edge=array(E,E->lmesh.nel+1);
+        p->length=array(E,E->lmesh.nel+1);p->ekappa=array(E,E->lmesh.nel+1);
+        cache_heat_geometry(E);
+        p->gp_capacity=array(E,(E->lmesh.nel+1)*W70_NQ);
+        p->gp_k=array(E,(E->lmesh.nel+1)*8);
+        p->gp_fraction=array(E,(E->lmesh.nel+1)*W70_NQ*PHASE_TRANSITIONS);
+    }
+    if(p->p4) {
+        if(!p->heat_residual)p->heat_residual=array(E,(E->lmesh.nel+1)*8);
+        if(!p->element_source)p->element_source=array(E,(E->lmesh.nel+1)*8);
+    }
+    heat_quadrature(E,field,HEAT_OPERATOR,NULL);
+    pt_pop();
 }
 
 
+#ifdef DIRECT_AUDIT
 /* Element heating follows the established EBA quadrature convention. The
  * shared source routines use actual velocity; only their temperature view is
  * switched to the frozen heat-stage field. No legacy CBF residual is called. */
@@ -373,20 +526,31 @@ static void heat_load_timed_impl(struct All_variables *E,const double *field,dou
         get_global_shape_fn(E,e,&GN,&dx,&omega,0,1,rtf,E->mesh.levmax,1);
         z=(e-1)%E->lmesh.elz+1;
         for(g=1;g<=8;g++) { tg[g]=0;for(a=1;a<=8;a++) tg[g]+=E->N.vpt[GNVINDEX(a,g)]*field[E->ien[1][e].node[a]]; }
-        w85_transport(E,e,&dx,rtf[3],tg,rho,cp,k,kap,1);
+        w85_transport(E,e,&omega,rtf,field,tg,rho,cp,k,kap,1);
         for(g=1;g<=8;g++) {
-            double capacity,pressure,fractions[PHASE_TRANSITIONS],w=omega.vpt[g]*g_point[g].weight[2];
+            double w=omega.vpt[g]*g_point[g].weight[2];
             double internal=.5*(E->refstate.rho[z]+E->refstate.rho[z+1])*composition_heating(E,1,e);
-            phase_coefficients(E,e,g,&dx,rtf[3][g],tg[g],rho[g],cp[g],&capacity,&pressure,fractions);
             diagnostics.volume[e]+=w;
             diagnostics.trial[e*PD_NQ+PD_INTERNAL]+=w*internal;
             diagnostics.trial[e*PD_NQ+PD_ADI]+=w*adi[e];
             diagnostics.trial[e*PD_NQ+PD_VISC]+=w*visc[e];
-            diagnostics.trial[e*PD_NQ+PD_PHASE]-=w*pressure;
             diagnostics.trial[e*PD_NQ+PD_RAW]+=w*raw[e];
-            totals[0]+=w*internal;totals[1]-=w*adi[e];totals[2]+=w*visc[e];totals[3]+=w*pressure;totals[4]+=w*raw[e];
-            for(a=1;a<=8;a++) {n=E->ien[1][e].node[a];load[n]+=w*E->N.vpt[GNVINDEX(a,g)]*(internal-adi[e]+visc[e]+pressure);
-                if(E->pices.p4)E->pices.element_source[e*8+a-1]+=w*E->N.vpt[GNVINDEX(a,g)]*(internal-adi[e]+visc[e]+pressure);}
+            totals[0]+=w*internal;totals[1]-=w*adi[e];totals[2]+=w*visc[e];totals[4]+=w*raw[e];
+            for(a=1;a<=8;a++) {n=E->ien[1][e].node[a];load[n]+=w*E->N.vpt[GNVINDEX(a,g)]*(internal-adi[e]+visc[e]);
+                if(E->pices.p4)E->pices.element_source[e*8+a-1]+=w*E->N.vpt[GNVINDEX(a,g)]*(internal-adi[e]+visc[e]);}
+        }
+        for(g=1;g<=W70_NQ;g++) {
+            struct W70HeatPoint gp;
+            double input;
+            w70_heat_point(E,e,g,&omega,rtf,field,&gp);
+            input=gp.vol*gp.pressure;
+            totals[3]+=input;
+            diagnostics.trial[e*PD_NQ+PD_PHASE]-=input;
+            for(a=1;a<=8;a++) {
+                double term=input*gp.N[a];
+                load[E->ien[1][e].node[a]]+=term;
+                if(E->pices.p4)E->pices.element_source[e*8+a-1]+=term;
+            }
         }
     }
     free(adi);free(visc);free(raw);
@@ -400,42 +564,21 @@ static void heat_load(struct All_variables *E,const double *field,double *load,d
 }
 
 
-/* Only phases coupled to the heat solve constrain its substep. Density-only
- * pPv remains active in buoyancy without imposing a new thermal restriction. */
-static double phase_fraction_change(struct All_variables *E,
-    const double *current,const double *previous,int gp_count)
-{
-    int gp,phase_index;
-    double change=0.0;
-    for(gp=8;gp<gp_count;gp++)
-        for(phase_index=0;phase_index<phase_change_count(E);phase_index++)
-            if(phase_change_thermal_active(E,phase_index)) {
-                int index=gp*PHASE_TRANSITIONS+phase_index;
-                change=fmax(change,fabs(current[index]-previous[index])/.05);
-            }
-    return change;
-}
+#endif
+#include "direct_stage.h"
 
 /* Trial updates never modify Tp. Each retry starts from the same frozen
  * coefficients; coefficients are rebuilt for the next accepted substep. */
 static double eba_heat_stage_timed_impl(struct All_variables *E,double *g,const double *old,
     double *rhs,double remaining,double ledger[7])
 {
-    int e,a,b,n,j,attempt,nn=E->lmesh.nno,ng=(E->lmesh.nel+1)*8;
+    int e,a,n,j,attempt,nn=E->lmesh.nno;
     double ds,maxrate=0,change,totals[5],storage=0,boundary=0;
-    double pt_local_rate=0,pt_cap=0,pt_k=0,pt_phase=0,pt_invalid=0;
-    int pt_node=0,pt_cap_gp=0,pt_k_gp=0;
-    double *capacity=array(E,ng),*conductivity=array(E,ng),*fraction=array(E,ng*PHASE_TRANSITIONS);
+    double pt_local_rate=0;
+    int pt_node=0;
     double energy_old_mass=energy(E,old);
-    PT_CALL("frozen_assembly",assemble(E,old));
+    PT_CALL("frozen_assembly",direct_stage(E,old,rhs,totals,remaining));
     diagnostics.values[PD_REBASE]+=energy(E,old)-energy_old_mass;
-    memcpy(capacity,E->pices.gp_capacity,ng*sizeof(double));memcpy(conductivity,E->pices.gp_k,ng*sizeof(double));
-    memcpy(fraction,E->pices.gp_fraction,ng*PHASE_TRANSITIONS*sizeof(double));
-    heat_load(E,old,rhs,totals);
-    pt_push("diffusion_rhs");
-    for(e=1;e<=E->lmesh.nel;e++) for(a=1;a<=8;a++) for(b=1;b<=8;b++)
-        rhs[E->ien[1][e].node[a]]-=E->pices.K[e*64+(a-1)*8+b-1]*old[E->ien[1][e].node[b]];
-    pt_pop();
     PT_CALL("rhs_exchange",exchange(E,rhs));
     for(n=1;n<=nn;n++) if(!fixed(E,n)) {
         double rate=fabs(rhs[n]/E->pices.mass[n]);
@@ -446,7 +589,8 @@ static double eba_heat_stage_timed_impl(struct All_variables *E,double *g,const 
     maxrate=reduce(E,maxrate,MPI_MAX);ds=fmin(remaining,E->pices.dt_heat);
     if(maxrate>0)ds=fmin(ds,.01/maxrate);
     for(attempt=0;attempt<50;attempt++) {
-        pt_cap=pt_k=pt_phase=pt_invalid=0;pt_cap_gp=pt_k_gp=0;
+        struct heat_trial trial={0};
+        int pt_invalid;
         change=0;
         for(n=1;n<=nn;n++) {
             g[n]=fixed(E,n)?old[n]:old[n]+ds*rhs[n]/E->pices.mass[n];
@@ -455,20 +599,13 @@ static double eba_heat_stage_timed_impl(struct All_variables *E,double *g,const 
         pt_invalid=(change!=0);
         change=reduce(E,change,MPI_MAX);
         if(change==0) {
-            PT_CALL("trial_assembly",assemble(E,g));
-            for(j=8;j<ng;j++) {
-                double c=fabs(E->pices.gp_capacity[j]/capacity[j]-1)/.1;
-                double k=fabs(E->pices.gp_k[j]/conductivity[j]-1)/.1;
-                if(pt_active){if(c>pt_cap){pt_cap=c;pt_cap_gp=j;}if(k>pt_k){pt_k=k;pt_k_gp=j;}}
-                change=fmax(change,fmax(c,k));
-            }
-            pt_phase=phase_fraction_change(E,E->pices.gp_fraction,fraction,ng);
-            change=fmax(change,pt_phase);
+            /* Never overwrite the frozen operator, including on a retry.
+             * Storage, boundary reactions, CBF and Tp all use this state. */
+            PT_CALL("trial_gp",heat_quadrature(E,g,HEAT_TRIAL,&trial));
+            change=fmax(trial.capacity_ratio,fmax(trial.k_ratio,trial.phase_ratio));
             change=reduce(E,change,MPI_MAX);
         }
-        /* Restore frozen M and kappa for update accounting and Tp relaxation. */
-        PT_CALL("restore_assembly",assemble(E,old));
-        if(pt_active)fprintf(pt_heat,"{\"step\":%d,\"rank\":%d,\"attempt\":%d,\"remaining\":%.17g,\"ds\":%.17g,\"dt_heat\":%.17g,\"maxrate_global\":%.17g,\"maxrate_local\":%.17g,\"rate_node\":%d,\"capacity_ratio_local\":%.17g,\"capacity_gp\":%d,\"k_ratio_local\":%.17g,\"k_gp\":%d,\"phase_ratio_local\":%.17g,\"invalid_local\":%d,\"accepted\":%d}\n",E->monitor.solution_cycles,E->parallel.me,attempt,remaining,ds,E->pices.dt_heat,maxrate,pt_local_rate,pt_node,pt_cap,pt_cap_gp,pt_k,pt_k_gp,pt_phase,(int)pt_invalid,change<=1);
+        if(pt_active)fprintf(pt_heat,"{\"step\":%d,\"rank\":%d,\"attempt\":%d,\"remaining\":%.17g,\"ds\":%.17g,\"dt_heat\":%.17g,\"maxrate_global\":%.17g,\"maxrate_local\":%.17g,\"rate_node\":%d,\"capacity_ratio_local\":%.17g,\"capacity_gp\":%d,\"k_ratio_local\":%.17g,\"k_gp\":%d,\"phase_ratio_local\":%.17g,\"invalid_local\":%d,\"accepted\":%d}\n",E->monitor.solution_cycles,E->parallel.me,attempt,remaining,ds,E->pices.dt_heat,maxrate,pt_local_rate,pt_node,trial.capacity_ratio,trial.capacity_gp,trial.k_ratio,trial.k_gp,trial.phase_ratio,pt_invalid,change<=1);
         if(change<=1)break;
         ds*=.5;
     }
@@ -478,7 +615,6 @@ static double eba_heat_stage_timed_impl(struct All_variables *E,double *g,const 
         if(fixed(E,n))boundary-=ds*E->pices.emass[e*8+a-1]/E->pices.mass[n]*rhs[n];
         if(E->pices.p4) {
             double residual=E->pices.element_source[e*8+a-1];
-            for(b=1;b<=8;b++)residual-=E->pices.K[e*64+(a-1)*8+b-1]*old[E->ien[1][e].node[b]];
             E->pices.heat_residual[e*8+a-1]+=(ds*residual-E->pices.emass[e*8+a-1]*(g[n]-old[n]))/E->advection.timestep;
         }
     }
@@ -489,7 +625,7 @@ static double eba_heat_stage_timed_impl(struct All_variables *E,double *g,const 
     /* Boundary reaction closes the frozen-capacity FE ledger. It is not CBF. */
     ledger[5]+=boundary;
     PT_CALL("reservoir_audit",w85_res_heat(E,old,g,rhs,ds));
-    free(capacity);free(conductivity);free(fraction);return ds;
+    return ds;
 }
 
 static double eba_heat_stage(struct All_variables *E,double *g,const double *old,
@@ -622,7 +758,7 @@ static void pices_assimilate(struct All_variables *E,double *g,double dt)
     double *save=E->T[1],time=E->monitor.elapsed_time,stored=0,reconciliation=0;
     memcpy(before,g,(nn+1)*sizeof(double));
     double before_rebase=energy(E,g);
-    PT_CALL("ta_assembly",assemble(E,g)); /* same frozen heat capacity for both diagnostic ledgers */
+    PT_CALL("ta_light",heat_quadrature(E,g,HEAT_REBASE,NULL));
     diagnostics.values[PD_REBASE]+=energy(E,g)-before_rebase;
     E->T[1]=g;E->monitor.elapsed_time=time+dt;
     lith_age_conform_tbc(E);
@@ -1107,7 +1243,7 @@ void pices_advance(struct All_variables *E)
     g=array(E,nn+1);old=array(E,nn+1);dg=array(E,nn+1);mapped=array(E,nn+1);rhs=array(E,nn+1);previous=array(E,nn+1);
     for(n=1;n<=nn;n++) previous[n]=E->T[1][n];
     PT_CALL("reservoir_audit",w85_res_begin(E,previous));
-    if(E->pices.eba)PT_CALL("step_start_assembly",assemble(E,previous));
+    if(E->pices.eba)PT_CALL("step_start_light",heat_quadrature(E,previous,HEAT_REBASE,NULL));
     before=energy(E,previous);
     PT_CALL("reservoir_audit",w85_res_before(E,previous));
     diagnostics.valid=0;diagnostics.step=E->monitor.solution_cycles;
@@ -1176,6 +1312,11 @@ void pices_advance(struct All_variables *E)
             if(fabs(sub[p])>submax)submax=fabs(sub[p]);
         }
         project(E,sub,mapped,0,NULL);
+        /* Prescribed temperatures have no grid increment. Returning the
+         * projected subgrid correction there would drive boundary particles
+         * past the imposed temperature even when the grid stays fixed. */
+        if(E->pices.eba)
+            for(n=1;n<=nn;n++) if(fixed(E,n)) mapped[n]=0.;
         for(n=1;n<=nn;n++) mapped[n]=dg[n]-mapped[n];
         for(p=1;p<=np;p++) {
             double *tp=&E->trace.extraq[1][E->pices.slot][p];

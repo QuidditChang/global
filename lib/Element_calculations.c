@@ -33,6 +33,7 @@
 #include "element_definitions.h"
 #include "global_defs.h"
 #include "material_properties.h"
+#include "pices_gp4.h"
 
 
 
@@ -1204,10 +1205,18 @@ void get_elt_f(E,el,elt_f,bcs,m)
   if ((el-1)%E->lmesh.elz==0)
       construct_c3x3matrix_el(E,el,&E->element_Cc,&E->element_Ccx,E->mesh.levmax,m,0);
 
-  for(p=0;p<n;p++) elt_f[p] = 0.0;
+  /* Apply boundary lifting once, after combining the two parts of the load. */
+  const double *background=E->buoyancy[m];
+  if(pices_gp4_active(E)) {
+      const double *f410=w70_force(E,el,0), *f520=w70_force(E,el,1), *f660=w70_force(E,el,2);
+      background=w70_background(E,m);
+      for(p=0;p<n;p++) elt_f[p]=f410[p]+f520[p]+f660[p];
+  } else {
+      for(p=0;p<n;p++) elt_f[p]=0.0;
+  }
 
   for(p=1;p<=ends;p++)
-    force[p] = E->buoyancy[m][E->ien[m][el].node[p]];
+    force[p] = background[E->ien[m][el].node[p]];
 
   for(j=1;j<=vpts;j++)       {   /*compute force at each int point */
     force_at_gs[j] = 0.0;

@@ -93,6 +93,10 @@ int main(void) {
  struct Phase_transition *p=&E->control.phase[pPv_PHASE_INDEX];
  float *values[]={&p->depth,&p->density_jump,&p->entropy_jump,&p->Ra,
   &p->clapeyron,&p->transT,&p->inv_width,&E->control.pPv_k_ratio,&E->control.pPv_eta_ratio};
+ /* af0605d predates the configurable inner solve. Its fingerprint
+    corresponds to current_rhs at 1e-6, not a zero-initialized policy. */
+ strcpy(E->control.pices_stokes_inner_policy,"current_rhs");
+ E->control.pices_stokes_inner_rtol=1.e-6;
  fingerprint(E,h,0);printf("legacy %s\n",h);
  fingerprint(E,h,1);printf("legacy_coverage %s\n",h);
  for(i=0;i<9;i++)*values[i]=(i+1)*.125f;

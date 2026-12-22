@@ -39,6 +39,7 @@
 #include "pices_composition_volume.h"
 #include "drive_solvers.h"
 #include "phase_change.h"
+#include "pices_gp4.h"
 
 double global_vdot();
 double vnorm_nonnewt();
@@ -932,42 +933,64 @@ static void eba_shell_add(struct All_variables *E, int term, int element,
         += integral;
 }
 
-/* Use the same spherical basis rotation and quadrature as get_elt_f, rather
- * than multiplying interpolated scalar radial velocities in different bases. */
-static void eba_radial_work(struct All_variables *E, double **force, int term,
+/* With GP4 only thermal, chemical and pPv loads remain nodal. */
+enum { EBA_RADIAL_COUNT = 2 + PHASE_TRANSITIONS };
+static double eba_element_work(struct All_variables *,int,int,const double *);
+
+/* Share the geometry and rotated radial velocity across force components.
+ * Keep the get_elt_f basis and each term's own quadrature and shell order. */
+static void eba_radial_work(struct All_variables *E, double **force[EBA_RADIAL_COUNT],
                             double scale)
 {
-    int m, e, i, a, d, node, eq;
-    double f, ur, integral, weight, rtf[4][9];
+    static const int term[EBA_RADIAL_COUNT] = {
+        EBA_WTHERMAL, EBA_WCHEMICAL, EBA_W410, EBA_W520, EBA_W660, EBA_WpPv
+    };
+    const int first_phase = pices_gp4_active(E) ? LEGACY_PHASE_TRANSITIONS : 0;
+    const int nfields = EBA_RADIAL_COUNT - first_phase;
+    int m, e, i, a, d, node, eq, k;
+    double ur, weight, rtf[4][9];
     struct Shape_function GN;
     struct Shape_function_dx GNx;
     struct Shape_function_dA dOmega;
-    void get_global_shape_fn();
-    void construct_c3x3matrix_el();
+    void get_global_shape_fn(struct All_variables *, int, struct Shape_function *,
+                             struct Shape_function_dx *, struct Shape_function_dA *,
+                             int, int, double [4][9], int, int);
+    void construct_c3x3matrix_el(struct All_variables *, int, struct CC *,
+                                 struct CCX *, int, int, int);
     const int lev = E->mesh.levmax;
     for(m=1; m<=E->sphere.caps_per_proc; m++)
         for(e=1; e<=E->lmesh.nel; e++) {
+            double integral[EBA_RADIAL_COUNT] = {0.0};
             get_global_shape_fn(E,e,&GN,&GNx,&dOmega,0,1,rtf,lev,m);
             if((e-1)%E->lmesh.elz == 0)
                 construct_c3x3matrix_el(E,e,&E->element_Cc,&E->element_Ccx,
                                         lev,m,0);
-            integral = 0.0;
             for(i=1; i<=vpoints[E->mesh.nsd]; i++) {
-                f = ur = 0.0;
+                double f[EBA_RADIAL_COUNT] = {0.0};
+                ur = 0.0;
                 for(a=1; a<=enodes[E->mesh.nsd]; a++) {
                     node = E->ien[m][e].node[a];
                     weight = E->N.vpt[GNVINDEX(a,i)];
-                    f += weight * force[m][node];
+                    for(k=0; k<nfields; k++)
+                        f[k] += weight * force[k][m][node];
                     for(d=1; d<=E->mesh.nsd; d++) {
                         eq = E->id[m][node].doff[d];
                         ur += weight * E->element_Cc.vpt[BVINDEX(3,d,a,i)]
                             * E->U[m][eq];
                     }
                 }
-                integral += scale*f*ur*dOmega.vpt[i]
-                    * g_point[i].weight[E->mesh.nsd-1];
+                for(k=0; k<nfields; k++)
+                    integral[k] += scale*f[k]*ur*dOmega.vpt[i]
+                        * g_point[i].weight[E->mesh.nsd-1];
             }
-            eba_shell_add(E,term,e,integral);
+            for(k=0; k<nfields; k++)
+                eba_shell_add(E,term[k<2 ? k : k+first_phase],e,integral[k]);
+            /* W70 shared element loads already contain the 2x2x4 quadrature
+             * and horizontal mean subtraction. Dot each with the same velocity
+             * as Wbody, before rigid rotation or boundary elimination. */
+            for(k=0; k<first_phase; k++)
+                eba_shell_add(E,EBA_W410+k,e,
+                    scale*eba_element_work(E,m,e,w70_force(E,e,k)));
         }
 }
 
@@ -1035,7 +1058,9 @@ static void write_eba_mechanical_power(struct All_variables *E)
     double scale = E->control.disptn_number/E->control.Atemp;
     double elt_f[24], reaction, viscosity, value, local_traction=0.0;
     double **ku, **au, **gradp, **external, **ubc, **uother, **divu;
-    double **thermal, **chemical, **phase[PHASE_TRANSITIONS];
+    const int first_phase = pices_gp4_active(E) ? LEGACY_PHASE_TRANSITIONS : 0;
+    const int nfields = EBA_RADIAL_COUNT - first_phase;
+    double **thermal, **chemical, **force[EBA_RADIAL_COUNT];
     double *totals = eba_power_cache.total;
     float *strain;
     void assemble_div_u();
@@ -1044,6 +1069,7 @@ static void write_eba_mechanical_power(struct All_variables *E)
     void strain_rate_2_inv();
     void remove_horiz_ave2();
 
+    w85_st_push("mechanical_setup");
     eba_power_owner = NULL;
     free(eba_power_cache.shell_integrals);
     eba_power_cache.depth_count = E->mesh.noz-1;
@@ -1058,11 +1084,17 @@ static void write_eba_mechanical_power(struct All_variables *E)
     external=allocate_equation_field(E); ubc=allocate_equation_field(E);
     uother=allocate_equation_field(E); divu=allocate_element_field(E);
     au=allocate_equation_field(E);
+    w85_st_pop();
+
+    w85_st_push("mechanical_operator");
     eba_full_viscous_action(E,ku,au);
     totals[EBA_DAUG]=scale*global_vdot(E,E->U,au,lev);
     assemble_grad_p_unstripped(E,gradp);
     assemble_div_u(E,E->U,divu,lev);
     totals[EBA_DOPERATOR]=scale*global_vdot(E,E->U,ku,lev);
+    w85_st_pop();
+
+    w85_st_push("mechanical_body_traction");
     for(m=1; m<=E->sphere.caps_per_proc; m++) {
         for(e=1; e<=E->lmesh.nel; e++) {
             get_elt_f(E,e,elt_f,0,m);
@@ -1080,6 +1112,9 @@ static void write_eba_mechanical_power(struct All_variables *E)
             local_traction += scale*eba_element_work(E,m,e,elt_f);
         }
     }
+    w85_st_pop();
+
+    w85_st_push("mechanical_boundary");
     (E->solver.exchange_id_d)(E,external,lev);
     for(m=1; m<=E->sphere.caps_per_proc; m++) {
         for(i=0; i<neq; i++)
@@ -1100,9 +1135,12 @@ static void write_eba_mechanical_power(struct All_variables *E)
     totals[EBA_POTHER]=scale*global_vdot(E,uother,external,lev);
     MPI_Allreduce(&local_traction,&totals[EBA_WTRACTION],1,MPI_DOUBLE,
                   MPI_SUM,E->parallel.world);
+    w85_st_pop();
 
-    thermal=allocate_nodal_field(E); chemical=allocate_nodal_field(E);
-    for(k=0; k<PHASE_TRANSITIONS; k++) phase[k]=allocate_nodal_field(E);
+    w85_st_push("mechanical_fields");
+    for(k=0; k<nfields; k++) force[k]=allocate_nodal_field(E);
+    thermal=force[0];
+    chemical=force[1];
     for(m=1; m<=E->sphere.caps_per_proc; m++)
         for(node=1; node<=E->lmesh.nno; node++) {
             nz=(node-1)%E->lmesh.noz+1;
@@ -1115,22 +1153,24 @@ static void write_eba_mechanical_power(struct All_variables *E)
                         *E->composition.comp_node[m][j][node];
             thermal[m][node]*=E->refstate.gravity[nz];
             chemical[m][node]*=E->refstate.gravity[nz];
-            for(k=0; k<phase_change_count(E); k++)
+            for(k=first_phase; k<phase_change_count(E); k++)
                 if(E->control.phase[k].Ra!=0.0)
-                    phase[k][m][node]=-E->control.phase[k].Ra
-                        *phase_change_density_fraction(E,k,m,node,
-                            E->phase_B[k][m][node])
+                    force[2+k-first_phase][m][node]=-E->control.phase[k].Ra
+                        *phase_change_density_fraction(E,k,m,node,E->phase_B[k][m][node])
                         *E->refstate.gravity[nz];
         }
-    remove_horiz_ave2(E,thermal); remove_horiz_ave2(E,chemical);
-    eba_radial_work(E,thermal,EBA_WTHERMAL,scale);
-    eba_radial_work(E,chemical,EBA_WCHEMICAL,scale);
-    for(k=0; k<PHASE_TRANSITIONS; k++) {
-        remove_horiz_ave2(E,phase[k]);
-        eba_radial_work(E,phase[k],
-                        k==pPv_PHASE_INDEX ? EBA_WpPv : EBA_W410+k,scale);
-        free_nodal_field(E,phase[k]);
-    }
+    w85_st_pop();
+
+    w85_st_push("mechanical_hmean");
+    for(k=0; k<nfields; k++) remove_horiz_ave2(E,force[k]);
+    w85_st_pop();
+
+    w85_st_push("mechanical_radial");
+    eba_radial_work(E,force,scale);
+    w85_st_pop();
+    for(k=0; k<nfields; k++) free_nodal_field(E,force[k]);
+
+    w85_st_push("mechanical_dissipation");
     strain=(float *)malloc((E->lmesh.nel+1)*sizeof(float));
     if(!strain) MPI_Abort(E->parallel.world,1);
     for(m=1; m<=E->sphere.caps_per_proc; m++) {
@@ -1153,6 +1193,9 @@ static void write_eba_mechanical_power(struct All_variables *E)
             }
         }
     }
+    w85_st_pop();
+
+    w85_st_push("mechanical_reduce");
     MPI_Allreduce(MPI_IN_PLACE,eba_power_cache.shell_integrals,
                   EBA_POWER_COUNT*eba_power_cache.depth_count,MPI_DOUBLE,
                   MPI_SUM,E->parallel.world);
@@ -1179,6 +1222,9 @@ static void write_eba_mechanical_power(struct All_variables *E)
     totals[EBA_RHEATING_OPERATOR]=totals[EBA_DOPERATOR]-totals[EBA_QVISC];
     eba_power_cache.qvis_mode=E->control.qvis_mode;
     eba_power_owner=E;
+    w85_st_pop();
+
+    w85_st_push("mechanical_output");
     if(E->parallel.me==0) {
         fprintf(E->fp,"MECHANICAL_POWER  step=%d  scale=Di/Atemp  formulation=EBA  elapsed_time=%.17g  state=pre_rigid_rotation\n",
                 eba_power_cache.step,eba_power_cache.elapsed_time);
@@ -1193,8 +1239,8 @@ static void write_eba_mechanical_power(struct All_variables *E)
         fprintf(E->fp,"%-20s  %+.17e\n","Qvisc_raw",totals[EBA_QVISC]);
         fflush(E->fp);
     }
+    w85_st_pop();
     free(strain);
-    free_nodal_field(E,thermal); free_nodal_field(E,chemical);
     free_equation_field(E,au);
     free_equation_field(E,ku); free_equation_field(E,gradp);
     free_equation_field(E,external); free_equation_field(E,ubc);

@@ -63,12 +63,14 @@ static void p1_test_initial(struct All_variables *E)
         E->trace.extraq[1][E->pices.slot][p]=((p%2?50.0:1100.0)-E->data.Ttop)/E->data.ref_temperature;
     if(mode && !strcmp(mode,"empty")) { E->trace.ntracers[1]=0; E->trace.ilast_tracer_count=0; }
     /* Local FE matrices for independent symmetry/PSD and analytic tests. */
-    snprintf(path,sizeof(path),"matrix.%d.txt",E->parallel.me);f=fopen(path,"w");
-    for(n=1;n<=E->lmesh.nel;n++) {
-        int b;
-        for(a=0;a<8;a++)for(b=0;b<8;b++)fprintf(f,"%.17g%c",E->pices.K[n*64+a*8+b],b==7?'\n':' ');
+    if(E->pices.K) {
+        snprintf(path,sizeof(path),"matrix.%d.txt",E->parallel.me);f=fopen(path,"w");
+        for(n=1;n<=E->lmesh.nel;n++) {
+            int b;
+            for(a=0;a<8;a++)for(b=0;b<8;b++)fprintf(f,"%.17g%c",E->pices.K[n*64+a*8+b],b==7?'\n':' ');
+        }
+        fclose(f);
     }
-    fclose(f);
     p1_test_velocity(E);
 }
 
