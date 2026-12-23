@@ -40,6 +40,10 @@
 #include "CBF_face_geometry.h"
 #include "pices.h"
 #include "CBF_native_output.h"
+#include <stdlib.h>
+#include <math.h>
+#include "CBF_binary.h"
+#include "CBF_fast.h"
 #include <float.h>
 #include <math.h>		/* for sqrt */
 
@@ -225,6 +229,12 @@ static void heat_flux_CBF_boundary(struct All_variables *E, int top,
     double er[9],x[4][3],dm[4],totals[2]={0,0},global_totals[2];
     double extrema[2]={-DBL_MAX,DBL_MAX}, global_extrema[2];
     void parallel_process_termination();
+    double t0,t1,t2,t3,t4,times[5],peak[5];
+    if(write_native && CBF_fast_enabled()) {
+        CBF_fast_boundary(E,top,slice_flux,stats);
+        return;
+    }
+    if(write_native) t0=MPI_Wtime();
 
     for(m=1;m<=E->sphere.caps_per_proc;++m) {
         rhs[m]=(double *)calloc(E->lmesh.nno+2,sizeof(double));
@@ -234,6 +244,7 @@ static void heat_flux_CBF_boundary(struct All_variables *E, int top,
     }
     MPI_Allreduce(&bad,&global_bad,1,MPI_INT,MPI_MAX,E->parallel.world);
     if(global_bad) parallel_process_termination();
+    if(write_native) t1=MPI_Wtime();
     if(active) for(m=1;m<=E->sphere.caps_per_proc;++m)
         for(e=top ? elz : 1;e<=E->lmesh.nel;e+=elz) {
             if(E->pices.enabled && E->pices.p4)
@@ -259,8 +270,10 @@ static void heat_flux_CBF_boundary(struct All_variables *E, int top,
             fprintf(stderr,"CBF requires finite RHS, positive faces and Dirichlet radial boundaries\n");
         parallel_process_termination();
     }
+    if(write_native) t2=MPI_Wtime();
     E->exchange_node_d(E,rhs,lev);
     E->exchange_node_d(E,mass,lev);
+    if(write_native) t3=MPI_Wtime();
     if(active) for(m=1;m<=E->sphere.caps_per_proc;++m)
         for(i=1;i<=E->lmesh.nsf;++i) {
             node=top ? E->surf_node[m][i] : E->surf_node[m][i]-E->lmesh.noz+1;
@@ -299,12 +312,23 @@ static void heat_flux_CBF_boundary(struct All_variables *E, int top,
         stats[1]=global_extrema[0]; stats[2]=global_extrema[1];
         stats[3]=global_totals[1]*length*length;
     }
+    if(write_native) t4=MPI_Wtime();
     if(write_native && E->parallel.me==0) {
         fprintf(E->fp,"CBF_GLL_Q1 boundary=%s mean_W_m2=%.16e area_nd=%.16e\n",
                 top ? "top" : "bottom",global_totals[0]/global_totals[1],global_totals[1]);
         fflush(E->fp);
     }
-    if(write_native) CBF_native_boundary(E,top,rhs,mass,qnodal,global_totals);
+    if(write_native) {
+        if(CBF_binary_enabled()) CBF_binary_boundary(E,top,rhs,mass,qnodal,global_totals);
+        else CBF_native_boundary(E,top,rhs,mass,qnodal,global_totals);
+        times[0]=t1-t0; times[1]=t2-t1; times[2]=t3-t2; times[3]=t4-t3; times[4]=MPI_Wtime()-t4;
+        MPI_Reduce(times,peak,5,MPI_DOUBLE,MPI_MAX,0,E->parallel.world);
+        if(E->parallel.me==0) {
+            fprintf(E->fp,"CBF_STAGE_TIMING step=%d boundary=%s setup_s=%.9g assembly_s=%.9g exchange_s=%.9g integrate_s=%.9g write_s=%.9g\n",
+                    E->monitor.solution_cycles,top?"top":"bottom",peak[0],peak[1],peak[2],peak[3],peak[4]);
+            fflush(E->fp);
+        }
+    }
     for(m=1;m<=E->sphere.caps_per_proc;++m) { free(rhs[m]); free(mass[m]); free(qnodal[m]); }
 }
 
