@@ -100,6 +100,7 @@ void pices_parameters(struct All_variables *E)
     E->pices.slot=-1;
     input_boolean("pices_test_no_diffusion",&E->pices.no_diffusion,"off",E->parallel.me);
     input_double("pices_cfl",&E->pices.cfl,"0.24",E->parallel.me);
+    input_boolean("pices_directional_cfl",&E->pices.directional_cfl,"off",E->parallel.me);
     input_double("pices_max_timestep_Ma",&E->pices.max_timestep_Ma,"0.1",E->parallel.me);
     input_int("pices_max_substeps",&E->pices.max_substeps,"10000,1,1000000",E->parallel.me);
     input_boolean("pices_ta_before_heat",&E->pices.ta_before_heat,"off",E->parallel.me);
@@ -1172,23 +1173,38 @@ int pices_time_finished(struct All_variables *E)
         age<=4*FLT_EPSILON*fmax(1.0,fabs(E->control.start_age));
 }
 
-/* Same element-local metric for automatic steps, fixed-step checks and logs.
- * h is the shortest of the 12 physical edges, U the largest nodal speed in
- * that element. This is a displacement estimate, not a trajectory error bound.
- * Empty elements also participate: arriving particles must see valid bounds.
+/* Use the same element-local estimate for automatic and fixed steps, including
+ * empty elements. The default is max nodal speed / shortest physical edge.
+ * Directional mode pairs the unmodified spherical components with the same
+ * physical lengths as std_timestep. Sum at each node before maximizing so
+ * opposing velocities cannot cancel. Neither metric is a trajectory bound.
  */
-static double particle_cfl_rate(struct All_variables *E,double *legacy_rate)
+static double particle_cfl_rate(struct All_variables *E,double *legacy_rate,double *edge_rate)
 {
-    int e,a,d,n;
-    double crossing=DBL_MAX,speed=0;
+    int e,a,d,n,directional=E->pices.directional_cfl;
+    double crossing=DBL_MAX,speed=0,peak=0;
     if(!E->pices.cfl_edge)pices_fail(E,"particle CFL before geometry assembly");
     for(e=1;e<=E->lmesh.nel;e++) {
-        double u=0,h=E->pices.cfl_edge[e];
+        double u=0,h=E->pices.cfl_edge[e],inv[4];
         if(!(h>0) || !isfinite(h))pices_fail(E,"invalid particle CFL element length");
+        if(directional)for(d=1;d<=3;d++) {
+            double length=E->eco[1][e].size[d];
+            if(!(length>0) || !isfinite(length))pices_fail(E,"invalid directional CFL element length");
+            inv[d]=1.0/length;
+        }
         for(a=1;a<=8;a++) {
-            double v=0;n=E->ien[1][e].node[a];
-            for(d=1;d<=3;d++)v+=E->sphere.cap[1].V[d][n]*E->sphere.cap[1].V[d][n];
+            double v=0,rate=0;
+            n=E->ien[1][e].node[a];
+            for(d=1;d<=3;d++) {
+                /* Preserve the original scalar metric's product precision. */
+                v+=E->sphere.cap[1].V[d][n]*E->sphere.cap[1].V[d][n];
+                if(directional)rate+=fabs(E->sphere.cap[1].V[d][n])*inv[d];
+            }
             if(!isfinite(v))pices_fail(E,"nonfinite particle CFL velocity");
+            if(directional) {
+                if(!isfinite(rate))pices_fail(E,"nonfinite directional CFL rate");
+                peak=fmax(peak,rate);
+            }
             u=fmax(u,sqrt(v));
         }
         speed=fmax(speed,u);
@@ -1197,14 +1213,19 @@ static double particle_cfl_rate(struct All_variables *E,double *legacy_rate)
     crossing=reduce(E,crossing,MPI_MIN);
     speed=reduce(E,speed,MPI_MAX);
     *legacy_rate=speed/E->pices.min_edge;
-    if(crossing==DBL_MAX)return 0;
     if(!(crossing>0) || !isfinite(1/crossing))pices_fail(E,"invalid particle CFL crossing time");
-    return 1/crossing;
+    *edge_rate=crossing==DBL_MAX?0:1/crossing;
+    return directional?reduce(E,peak,MPI_MAX):*edge_rate;
+}
+
+static const char *particle_cfl_metric(struct All_variables *E)
+{
+    return E->pices.directional_cfl?"element_directional_max_nodal_l1":"element_min_edge_max_nodal_speed";
 }
 
 static double checked_particle_cfl(struct All_variables *E,double dt,double *legacy_cfl)
 {
-    double legacy,rate=particle_cfl_rate(E,&legacy),cfl=dt*rate;
+    double legacy,edge,rate=particle_cfl_rate(E,&legacy,&edge),cfl=dt*rate;
     *legacy_cfl=dt*legacy;
     if(!(dt>0) || !isfinite(cfl) || cfl>E->pices.cfl*(1+8*FLT_EPSILON))
         pices_fail(E,"timestep exceeds element-local pices_cfl; reduce fixed_timestep");
@@ -1214,9 +1235,9 @@ static double checked_particle_cfl(struct All_variables *E,double dt,double *leg
 void pices_limit_timestep(struct All_variables *E)
 {
     double limit=E->advection.timestep,candidate=limit,particle,age=-1,knot=0;
-    double rate,legacy_rate;
+    double rate,legacy_rate,edge_rate;
     if(!E->pices.initialized || !(E->data.scalet>0))pices_fail(E,"automatic step before PICES setup");
-    rate=particle_cfl_rate(E,&legacy_rate);
+    rate=particle_cfl_rate(E,&legacy_rate,&edge_rate);
     particle=rate>0?E->pices.cfl/rate:DBL_MAX;
     limit=fmin(limit,fmin(particle,E->pices.max_timestep_Ma/E->data.scalet));
     if(E->control.lith_age || E->control.vbcs_file) {
@@ -1232,8 +1253,9 @@ void pices_limit_timestep(struct All_variables *E)
     if(E->advection.timestep>limit)E->advection.timestep=nextafterf(E->advection.timestep,0.f);
     if(E->monitor.elapsed_time+E->advection.timestep==E->monitor.elapsed_time)
         pices_fail(E,"automatic timestep below clock resolution");
-    fprintf(E->fp,"PICES_TIMESTEP step=%d candidate=%.17g dt=%.17g particle_limit=%.17g age_Ma=%.17g knot_Ma=%.17g cfl_target=%.17g cfl_metric=element_min_edge_max_nodal_speed legacy_particle_limit=%.17g\n",
-        E->monitor.solution_cycles,candidate,(double)E->advection.timestep,particle,age,knot,E->pices.cfl,legacy_rate>0?E->pices.cfl/legacy_rate:DBL_MAX);
+    fprintf(E->fp,"PICES_TIMESTEP step=%d candidate=%.17g dt=%.17g particle_limit=%.17g age_Ma=%.17g knot_Ma=%.17g cfl_target=%.17g cfl_metric=%s legacy_particle_limit=%.17g edge_particle_limit=%.17g\n",
+        E->monitor.solution_cycles,candidate,(double)E->advection.timestep,particle,age,knot,E->pices.cfl,particle_cfl_metric(E),
+        legacy_rate>0?E->pices.cfl/legacy_rate:DBL_MAX,edge_rate>0?E->pices.cfl/edge_rate:DBL_MAX);
 }
 
 /* Read-only operator-stage minima. Locations use the owning rank and local
@@ -1434,7 +1456,7 @@ void pices_advance(struct All_variables *E)
         }
     }
 
-    fprintf(E->fp,"PICES_STEP step=%d rank=%d time=%.17g dt=%.17g substeps=%d particles=%d cfl=%.17g Tmin=%.17g Tmax=%.17g mismatch=%.17g subgrid_max=%.17g remap_energy=%.17g heat_energy=%.17g derivative=heat_stage_only cfl_legacy=%.17g cfl_target=%.17g cfl_metric=element_min_edge_max_nodal_speed\n",E->monitor.solution_cycles,E->parallel.me,(double)E->monitor.elapsed_time,dt,ns,np,cfl,reduce(E,tmin,MPI_MIN),reduce(E,tmax,MPI_MAX),reduce(E,mismatch,MPI_MAX),reduce(E,submax,MPI_MAX),advected-before,heated-advected,legacy_cfl,E->pices.cfl);
+    fprintf(E->fp,"PICES_STEP step=%d rank=%d time=%.17g dt=%.17g substeps=%d particles=%d cfl=%.17g Tmin=%.17g Tmax=%.17g mismatch=%.17g subgrid_max=%.17g remap_energy=%.17g heat_energy=%.17g derivative=heat_stage_only cfl_legacy=%.17g cfl_target=%.17g cfl_metric=%s\n",E->monitor.solution_cycles,E->parallel.me,(double)E->monitor.elapsed_time,dt,ns,np,cfl,reduce(E,tmin,MPI_MIN),reduce(E,tmax,MPI_MAX),reduce(E,mismatch,MPI_MAX),reduce(E,submax,MPI_MAX),advected-before,heated-advected,legacy_cfl,E->pices.cfl,particle_cfl_metric(E));
     fflush(E->fp);
     free(g);free(old);free(dg);free(mapped);free(rhs);free(previous);free(sub);
     pt_pop();w85_sample_end(E);pt_end(E,ns);

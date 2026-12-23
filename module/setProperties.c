@@ -127,6 +127,7 @@ PyObject * pyCitcom_Advection_diffusion_set_properties(PyObject *self, PyObject 
     getIntProperty(properties, "pices_checkpoint", E->pices.checkpoint, fp);
     getIntProperty(properties, "pices_max_substeps", E->pices.max_substeps, fp);
     getDoubleProperty(properties, "pices_cfl", E->pices.cfl, fp);
+    getIntProperty(properties, "pices_directional_cfl", E->pices.directional_cfl, fp);
     getDoubleProperty(properties, "pices_max_timestep_Ma", E->pices.max_timestep_Ma, fp);
     getStringProperty(properties, "pices_volume_mode", pices_volume_mode, fp);
     if(strcmp(pices_volume_mode,"off") && strcmp(pices_volume_mode,"shadow") && strcmp(pices_volume_mode,"active")) {

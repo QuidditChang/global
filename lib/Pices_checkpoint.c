@@ -230,8 +230,9 @@ static void fingerprint(struct All_variables *E,char out[65],int legacy_coverage
   forcing_hash(E,&s);
  }
  if(!legacy_coverage) {
-  const char metric[]="element_min_edge_max_nodal_speed_v1";
-  pices_sha_add(&s,metric,sizeof(metric));
+  const char *metric=E->pices.directional_cfl ? "element_directional_max_nodal_l1_v1"
+                                              : "element_min_edge_max_nodal_speed_v1";
+  pices_sha_add(&s,metric,strlen(metric)+1);
   pices_sha_add(&s,&E->pices.cfl,sizeof(E->pices.cfl));
  }
  if(!legacy_coverage && !E->pices.consistent_projection) {
@@ -425,7 +426,7 @@ void pices_checkpoint_check_state(struct All_variables *E,const char *path) {
   if(E->parallel.me==0)fprintf(E->fp,"PICES_CHECKPOINT compatible_source=%s running_commit=%s all_other_metadata=exact reason=shared_spherical_geometry\n",getenv("PICES_RESTART_SOURCE_COMMIT"),PICES_SOLVER_COMMIT);
   return;
  }
- if(!E->pices.consistent_projection) {
+ if(!E->pices.consistent_projection && !E->pices.directional_cfl) {
   metadata_policy(E,path,state,expected,1);
   if(uncovered_restart_compatible(actual,expected)) {
    if(E->parallel.me==0)fprintf(E->fp,"PICES_CHECKPOINT compatible_source=%s running_commit=%s old_physics_validated=exact operator_transition=retain_grid_zero_increment_v1 timestep_transition=element_local_cfl_v1\n",getenv("PICES_RESTART_SOURCE_COMMIT"),PICES_SOLVER_COMMIT);

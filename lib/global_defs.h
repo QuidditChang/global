@@ -805,6 +805,7 @@ struct PICES_STATE {
     double *K, *mass, *emass, *length, *rate;
     double kappa, dt_heat, min_edge;
     double max_timestep_Ma, cfl;
+    int directional_cfl; /* Use the maximum nodal sum of directional crossing rates. */
     double *cfl_edge; /* Shortest physical edge of each element; no subgrid scaling. */
     double *ekappa, *gp_capacity, *gp_k, *gp_fraction;
     double *heat_residual, *element_source;
