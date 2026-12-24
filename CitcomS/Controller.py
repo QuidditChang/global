@@ -228,6 +228,10 @@ class Controller(Component):
                 ("caps", self.inventory.monitoringFrequency),
                 ("profiles", self.inventory.profileMonitoringFrequency),
                 ("cbf", CBF_frequency)):
+            # A fresh P4 state has no accepted heat residual. A restored
+            # positive step does, and must still publish its paired archive.
+            if name == "cbf" and step == 0 and os.environ.get("CITCOMS_CBF_BINARY") == "1":
+                continue
             if frequency > 0 and step % frequency == 0:
                 streams.append(name)
         if not streams:

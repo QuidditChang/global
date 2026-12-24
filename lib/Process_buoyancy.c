@@ -44,8 +44,6 @@
 #include <math.h>
 #include "CBF_binary.h"
 #include "CBF_fast.h"
-#include <float.h>
-#include <math.h>		/* for sqrt */
 
 
 void post_processing(struct All_variables *E)
@@ -318,9 +316,10 @@ static void heat_flux_CBF_boundary(struct All_variables *E, int top,
                 top ? "top" : "bottom",global_totals[0]/global_totals[1],global_totals[1]);
         fflush(E->fp);
     }
-    if(write_native) {
-        if(CBF_binary_enabled()) CBF_binary_boundary(E,top,rhs,mass,qnodal,global_totals);
-        else CBF_native_boundary(E,top,rhs,mass,qnodal,global_totals);
+    if(write_native && !CBF_binary_enabled())
+        CBF_native_boundary(E,top,rhs,mass,qnodal,global_totals);
+    else if(write_native) {
+        CBF_binary_boundary(E,top,rhs,mass,qnodal,global_totals);
         times[0]=t1-t0; times[1]=t2-t1; times[2]=t3-t2; times[3]=t4-t3; times[4]=MPI_Wtime()-t4;
         MPI_Reduce(times,peak,5,MPI_DOUBLE,MPI_MAX,0,E->parallel.world);
         if(E->parallel.me==0) {
@@ -427,6 +426,7 @@ static void evaluate_heat_flux_CBF(struct All_variables *E, int write_native,
 
 void heat_flux_CBF(struct All_variables *E)
 {
+    CBF_check_output_mode(E);
     evaluate_heat_flux_CBF(E,1,NULL);
 }
 

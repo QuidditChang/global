@@ -9,11 +9,10 @@
 #include <string.h>
 #include <float.h>
 #include <zlib.h>
-static int CBF_binary_enabled(void)
-{
-    const char *s=getenv("CITCOMS_CBF_BINARY");
-    return s && !strcmp(s,"1");
-}
+#include <errno.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <stdio.h>
 
 static void cbfb_require(struct All_variables *E,int ok,const char *why)
 {
@@ -23,6 +22,65 @@ static void cbfb_require(struct All_variables *E,int ok,const char *why)
         MPI_Abort(E->parallel.world,74);
         abort();
     }
+}
+
+/* Freeze the output mode on the first writer call. All ranks must make
+ * the same decision before taking different MPI communication paths. */
+static int cbf_mode = -1;
+static int CBF_binary_enabled(void) { return cbf_mode > 0; }
+static int CBF_fast_enabled(void) { return cbf_mode == 2; }
+
+static void CBF_check_output_mode(struct All_variables *E)
+{
+    const char *binary, *fast;
+    int mode, pair[2], limits[2];
+    if(cbf_mode>=0)return;
+    binary=getenv("CITCOMS_CBF_BINARY");
+    fast=getenv("CITCOMS_CBF_FAST");
+    cbfb_require(E,(!binary || !strcmp(binary,"0") || !strcmp(binary,"1")) &&
+                   (!fast || !strcmp(fast,"0") || !strcmp(fast,"1")),
+                 "CITCOMS_CBF_BINARY and CITCOMS_CBF_FAST must be 0 or 1");
+    mode=binary && !strcmp(binary,"1");
+    if(fast && !strcmp(fast,"1")) {
+        cbfb_require(E,mode,"CITCOMS_CBF_FAST=1 requires CITCOMS_CBF_BINARY=1");
+        mode=2;
+    }
+    pair[0]=mode; pair[1]=-mode;
+    MPI_Allreduce(pair,limits,2,MPI_INT,MPI_MAX,E->parallel.world);
+    cbfb_require(E,limits[0]==-limits[1],"inconsistent CBF mode across MPI ranks");
+    if(mode) {
+        cbfb_require(E,E->pices.enabled && E->pices.p4 && E->output.output_q_surf_CBF &&
+                     E->output.output_q_botm_CBF && E->parallel.nprocz==2 &&
+                     E->parallel.me_loc[3]==E->parallel.me%2 && E->sphere.caps_per_proc==1,
+                     "need P4, both boundaries, one cap and radial pairs");
+    }
+    cbf_mode=mode;
+}
+
+/* A positive restart can regenerate the same geometry. Check every byte,
+ * including the header, before reusing it. Never silently invalidate older
+ * archives by replacing their shared mesh or accepting a truncated one. */
+static int cbfb_reuse_mesh(struct All_variables *E,const char *path,
+                           const unsigned char h[96],const double *values,size_t len)
+{
+    unsigned char buf[65536];
+    const unsigned char *p=(const unsigned char *)values;
+    FILE *fp=fopen(path,"rb");
+    int ok;
+    if(!fp) {
+        cbfb_require(E,errno==ENOENT,"cannot read existing cbf.mesh.bin");
+        return 0;
+    }
+    ok=fread(buf,1,96,fp)==96 && !memcmp(buf,h,96);
+    while(ok && len) {
+        size_t n=len<sizeof(buf)?len:sizeof(buf);
+        ok=fread(buf,1,n,fp)==n && !memcmp(buf,p,n);
+        p+=n;
+        len-=n;
+    }
+    ok=ok && fgetc(fp)==EOF && !ferror(fp);
+    cbfb_require(E,fclose(fp)==0 && ok,"existing cbf.mesh.bin differs from current mesh");
+    return 1;
 }
 
 /* Store the checked header and data as one atomic unit on the root rank.
@@ -40,7 +98,6 @@ static uint32_t cbfb_store(struct All_variables *E,int mesh,int nn,int nf,int st
     n=mesh ? snprintf(path,sizeof(path),"%s/cbf.mesh.bin",E->control.data_dir)
            : snprintf(path,sizeof(path),"%s/cbf.%d.bin",E->control.data_dir,step);
     cbfb_require(E,n>0 && n<(int)sizeof(path),"archive path too long");
-    snprintf(tmp,sizeof(tmp),"%s.tmp",path);
     memcpy(h,mesh?"GQ1P4v01":"DQ1P4v01",8);
     fields[0]=E->parallel.nproc; fields[1]=nn; fields[2]=nf; fields[3]=mesh?0:step;
     memcpy(h+8,fields,16);
@@ -49,12 +106,31 @@ static uint32_t cbfb_store(struct All_variables *E,int mesh,int nn,int nf,int st
     sum=(uint32_t)crc32(0L,h,92);
     sum=(uint32_t)crc32(sum,(const Bytef *)values,(uInt)len);
     memcpy(h+92,&sum,4);
-    fp=fopen(tmp,"wb");
+    if(mesh) {
+        int fd;
+        if(cbfb_reuse_mesh(E,path,h,values,len)) {
+            fprintf(E->fp,"CBF_BINARY_MESH crc=%08x action=reused\n",(unsigned)sum);
+            return sum;
+        }
+        snprintf(tmp,sizeof(tmp),"%s.tmp.XXXXXX",path);
+        fd=mkstemp(tmp);
+        cbfb_require(E,fd>=0,"cannot create temporary mesh");
+        fp=fdopen(fd,"wb");
+    } else {
+        snprintf(tmp,sizeof(tmp),"%s.tmp",path);
+        fp=fopen(tmp,"wb");
+    }
     cbfb_require(E,fp!=NULL,"cannot open archive temporary file");
     cbfb_require(E,fwrite(h,1,sizeof(h),fp)==sizeof(h) &&
                     fwrite(values,sizeof(double),count,fp)==count && !ferror(fp),
                  "short archive write");
-    cbfb_require(E,fclose(fp)==0 && rename(tmp,path)==0,"archive close or rename failed");
+    cbfb_require(E,fclose(fp)==0,"archive close failed");
+    if(mesh) {
+        /* Publish only a complete mesh, without overwriting a racing writer. */
+        int published=link(tmp,path)==0;
+        cbfb_require(E,unlink(tmp)==0 && published,"cannot publish new cbf.mesh.bin");
+        fprintf(E->fp,"CBF_BINARY_MESH crc=%08x action=created\n",(unsigned)sum);
+    } else cbfb_require(E,rename(tmp,path)==0,"archive rename failed");
     return sum;
 }
 
@@ -71,10 +147,7 @@ static void CBF_binary_boundary(struct All_variables *E,int top,double *rhs[NCS]
         int pair[2],lo[2],hi[2],pos=0,ng,side=surf?SIDE_TOP:SIDE_BOTTOM;
         uint32_t one=1;
         double *block,*all=NULL,xyz[4][3],dm[4];
-        cbfb_require(E,top && elz>0 && nr%2==0 && E->parallel.nprocz==2 &&
-                     E->sphere.caps_per_proc==1 && surf==(me%2) &&
-                     E->pices.enabled && E->pices.p4 && E->output.output_q_surf_CBF &&
-                     E->output.output_q_botm_CBF,"need P4, both boundaries, one cap and radial pairs");
+        cbfb_require(E,top && elz>0 && nr%2==0,"invalid radial pairing or call order");
         cbfb_require(E,*(unsigned char *)&one==1 && sizeof(double)==8 && DBL_MANT_DIG==53,
                      "format v1 requires little-endian binary64");
         nn=E->lmesh.nsf; nf=E->lmesh.nel/elz;

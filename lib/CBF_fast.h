@@ -1,18 +1,12 @@
 #ifndef CITCOMS_CBF_FAST_H
 #define CITCOMS_CBF_FAST_H
-/* Experimental P4 output path for a fixed mesh, one cap per rank, nprocz=2.
+/* Opt-in P4 output path for a fixed mesh, one cap per rank, nprocz=2.
  * All caches live for one solver process and are rebuilt after a restart.
  * The PG and non-output diagnostic paths always use the original operator. */
 #include <stdlib.h>
 #include <math.h>
 #include <float.h>
 #include <string.h>
-
-static int CBF_fast_enabled(void)
-{
-    const char *s=getenv("CITCOMS_CBF_FAST");
-    return s && !strcmp(s,"1");
-}
 
 struct CBF_fast_pass {
     int peer, n, *node;

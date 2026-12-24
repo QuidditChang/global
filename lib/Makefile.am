@@ -62,6 +62,8 @@ sources = Pices_motion.c Pices_benchmark.c pices_benchmark.h Pices.c pices_gp4.h
 	qvis_limiter.h \
 	CBF_face_geometry.h \
 	CBF_native_output.h \
+	CBF_binary.h \
+	CBF_fast.h \
 	advection.h \
 	BC_util.c \
 	Checkpoints.c \
