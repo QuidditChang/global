@@ -177,6 +177,7 @@ int main(argc,argv)
   /* this section advances the time step;
    * replaced by CitcomS.Controller.march() */
   while ( E->control.keep_going   &&  (Emergency_stop == 0) ) {
+    int terminal;
 
     /* The next few lines of code were replaced by
      * pyCitcom_PG_timestep_solve() in Pyre version.
@@ -199,6 +200,9 @@ int main(argc,argv)
       E->control.keep_going = 0;
 
     if(pices_time_finished(E)) E->control.keep_going=0;
+    /* Match the Pyre terminal save for completed PICES runs only. A
+     * wall-clock stop below is not a completed geological integration. */
+    terminal = E->pices.enabled && !E->control.keep_going;
 
     cpu_total_seconds = CPU_time0()-start_time;
     if (cpu_total_seconds > E->control.record_all_until)  {
@@ -219,9 +223,13 @@ int main(argc,argv)
       if ((E->monitor.solution_cycles % E->output.write_q_files)==0)
 	heat_flux(E);
 
-    if ((E->monitor.solution_cycles % E->control.record_every)==0) {
+    if (E->control.record_every > 0 &&
+        (terminal || E->monitor.solution_cycles % E->control.record_every == 0)) {
 	(E->problem_output)(E, E->monitor.solution_cycles);
     }
+    /* The standalone driver has no profile cadence. The writer returns
+     * immediately when profile_optional selects no fields. */
+    if (terminal) output_profiles(E, E->monitor.solution_cycles);
 
     save_CBF_if_due(E);
 
@@ -229,7 +237,8 @@ int main(argc,argv)
     output_time(E, E->monitor.solution_cycles);
     p5_report(E);
 
-    if ((E->monitor.solution_cycles % E->control.checkpoint_frequency)==0) {
+    if (E->control.checkpoint_frequency > 0 &&
+        (terminal || E->monitor.solution_cycles % E->control.checkpoint_frequency == 0)) {
 	output_checkpoint(E);
     }
 

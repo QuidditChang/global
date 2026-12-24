@@ -658,7 +658,9 @@ void output_time(struct All_variables *E, int cycles)
   print_thermal_budget(E);
 
   if (E->parallel.me == 0) {
-    fprintf(E->fptime,"%d %.4e %.4e %.4e %.4e\n",
+    /* Preserve float clock values on readback, including the last step
+     * against a present-day boundary. Keep the two CPU columns unchanged. */
+    fprintf(E->fptime,"%d %.9e %.9e %.4e %.4e\n",
             cycles,
             E->monitor.elapsed_time,
             E->advection.timestep,

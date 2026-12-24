@@ -229,7 +229,7 @@ class Solver(Component):
         step = self.step
 
         # output spacing is 'monitoringFrequency'
-        if not (step % monitoringFrequency):
+        if monitoringFrequency > 0 and not (step % monitoringFrequency):
             output(self.all_variables, step)
 
         output_time(self.all_variables, step)
@@ -259,7 +259,7 @@ class Solver(Component):
     def checkpoint(self, checkpointFrequency):
         step = self.step
 
-        if not (step % checkpointFrequency):
+        if checkpointFrequency > 0 and not (step % checkpointFrequency):
             output_checkpoint(self.all_variables)
         return
 

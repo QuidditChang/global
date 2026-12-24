@@ -158,19 +158,33 @@ class Controller(Component):
 
 
     def save(self):
-        self.solver.save(self.inventory.monitoringFrequency)
-        self.solver.save_profiles(self.inventory.profileMonitoringFrequency)
-        # Opt-in motion experiment: preserve the pre-event replay states.
         import os
+        field_frequency = self.inventory.monitoringFrequency
+        profile_frequency = self.inventory.profileMonitoringFrequency
         checkpoint_frequency = self.inventory.checkpointFrequency
+        # Opt-in motion experiment: preserve the pre-event replay states.
         if os.environ.get("PICES_MOTION_AUDIT") == "1" and self.solver.step in (80, 90):
             checkpoint_frequency = 1
-        self.solver.checkpoint(checkpoint_frequency)
         CBF_frequency = self.inventory.monitoringFrequency_CBF
         if CBF_frequency < 0:
-            CBF_frequency = self.inventory.monitoringFrequency
+            CBF_frequency = field_frequency
+
+        # endTimestep has already accepted the final state. Override only
+        # this save, leaving the inherited CBF cadence and inventory intact.
+        terminal_frequencies = None
+        if self.done and self.solver.inventory.tsolver.inventory.energy_solver == "pices":
+            field_frequency = int(field_frequency > 0)
+            profile_frequency = int(profile_frequency > 0 and bool(
+                self.solver.inventory.output.inventory.profile_optional.strip()))
+            checkpoint_frequency = int(checkpoint_frequency > 0 and
+                self.solver.inventory.tsolver.inventory.pices_checkpoint)
+            terminal_frequencies = (field_frequency, profile_frequency, checkpoint_frequency)
+
+        self.solver.save(field_frequency)
+        self.solver.save_profiles(profile_frequency)
+        self.solver.checkpoint(checkpoint_frequency)
         self.solver.save_q_CBF(CBF_frequency)
-        self.publishOutputReady(CBF_frequency)
+        self.publishOutputReady(CBF_frequency, terminal_frequencies)
         if os.environ.get("CITCOMS_STORAGE_CONTROL"):
             self.storagePause()
         return
@@ -212,7 +226,7 @@ class Controller(Component):
         return
 
 
-    def publishOutputReady(self, CBF_frequency):
+    def publishOutputReady(self, CBF_frequency, terminal_frequencies=None):
         """Opt-in online processing: publish only after every writer returns.
 
         Python 2.6 compatible. The TA launcher supplies a fresh run-local
@@ -224,9 +238,14 @@ class Controller(Component):
             return
         step = self.step
         streams = []
+        if terminal_frequencies is None:
+            fields = self.inventory.monitoringFrequency
+            profiles = self.inventory.profileMonitoringFrequency
+        else:
+            fields, profiles, checkpoint = terminal_frequencies
         for name, frequency in (
-                ("caps", self.inventory.monitoringFrequency),
-                ("profiles", self.inventory.profileMonitoringFrequency),
+                ("caps", fields),
+                ("profiles", profiles),
                 ("cbf", CBF_frequency)):
             # A fresh P4 state has no accepted heat residual. A restored
             # positive step does, and must still publish its paired archive.
@@ -234,7 +253,7 @@ class Controller(Component):
                 continue
             if frequency > 0 and step % frequency == 0:
                 streams.append(name)
-        if not streams:
+        if not streams and terminal_frequencies is None:
             return
         # All field/profile/checkpoint/CBF writers have closed their files.
         self.solver.communicator.barrier()
@@ -242,11 +261,14 @@ class Controller(Component):
             return
         import json
         import sys
+        notice = {"version": 1, "step": step, "streams": streams}
+        if terminal_frequencies is not None:
+            notice.update(terminal=True, checkpoint=bool(checkpoint))
         temporary = os.path.join(directory, ".%d.tmp" % step)
         try:
             stream = open(temporary, "w")
             try:
-                json.dump({"version": 1, "step": step, "streams": streams}, stream)
+                json.dump(notice, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
             finally:
