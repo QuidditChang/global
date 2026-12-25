@@ -16,7 +16,7 @@ class ThermalAssimilationTest(unittest.TestCase):
   src=(ROOT/'lib/Lith_age.c').read_text()
   input_src=(ROOT/'lib/Full_read_input_from_files.c').read_text()
   src += '\n' + function(input_src, 'static void full_input_arrays_init(')
-  funcs=['static void full_input_arrays_init(', 'static float effective_plate_age_nd(', 'static double lith_age_surface_anomaly(', 'static double lith_age_target_temperature(', 'static double lith_age_old_temperature_weight(', 'static double lith_age_asml_thickness(', 'static double lith_age_relaxation_fraction(', 'static void assimilate_lith_relaxed(', 'static void validate_lith_age_asml(', 'void lith_age_temperature_bound_adj(', 'void lith_age_conform_tbc(', 'void assimilate_lith_conform_bcs(', 'void lith_age_update_tbc(', 'void lith_age_construct_tic(']
+  funcs=['static void full_input_arrays_init(', 'static float effective_plate_age_nd(', 'static double lith_age_surface_anomaly(', 'static double lith_age_target_temperature(', 'static double lith_age_old_temperature_weight(', 'static double lith_age_asml_thickness(', 'static double lith_age_relaxation_fraction(', 'void lith_age_relaxation_node(', 'static void assimilate_lith_relaxed(', 'static void validate_lith_age_asml(', 'void lith_age_temperature_bound_adj(', 'void lith_age_conform_tbc(', 'void assimilate_lith_conform_bcs(', 'void lith_age_update_tbc(', 'void lith_age_construct_tic(']
   prefix=r'''
 #include <assert.h>
 #include <math.h>
@@ -25,6 +25,7 @@ class ThermalAssimilationTest(unittest.TestCase):
 #include <string.h>
 #include "element_definitions.h"
 #include "global_defs.h"
+#include "lith_age_weight.h"
 static int reads=0;
 void parallel_process_termination(void) { abort(); }
 float find_age_in_MY(struct All_variables *E) { return 100.; }
@@ -100,14 +101,31 @@ int main(void) {
  assert(lith_age_old_temperature_weight(E,0,h)==0.);
  assert(lith_age_old_temperature_weight(E,h,h)==1.);
  assert(lith_age_old_temperature_weight(E,h/4,h)<lith_age_old_temperature_weight(E,h/2,h));
- /* Same trench support, but initialization applies full HSC anomaly. */
+ /* Initial plate cooling uses H away from the trench. */
  lith_age_construct_tic(E);
  expected=E->refstate.Tref[3]-lith_age_surface_anomaly(E,h/2,age);
  assert(fabs(E->T[1][3]-expected)<1e-7);
  assert(fabs(E->T[1][2]-(E->refstate.Tref[2]-lith_age_surface_anomaly(E,h,age)))<1e-7);
+ /* At -400 km the initial slab arc cannot obscure the H/2 cutoff. */
+ E->flag_depth2[1]=-.4;
+ lith_age_construct_tic(E);
+ assert(fabs(E->T[1][3]-expected)<1e-7);
+ assert(fabs(E->T[1][2]-E->refstate.Tref[2])<1e-7);
+ assert(fabs(lith_age_asml_thickness(E,1)/h-.003)<1e-8);
+ /* Inside the initial arc, the 65 Ma thermal age is independent of the
+    70 Ma plate cap. Test a node 100 km from the trench at 0.01 R depth. */
+ E->flag_depth2[1]=-.1f;
+ lith_age_construct_tic(E);
+ assert(fabs(E->T[1][4]-E->control.lith_age_mantle_temp*
+   erf((.05-hypot(.04,100./6371.))*.5/sqrt(65./E->data.scalet)))<1.e-7);
+ /* Beyond -637.1 km and on the positive side initialization uses H. */
+ E->flag_depth2[1]=-.7;
+ lith_age_construct_tic(E);
+ assert(fabs(E->T[1][2]-(E->refstate.Tref[2]-lith_age_surface_anomaly(E,h,age)))<1e-7);
  E->flag_depth2[1]=.05;
  lith_age_construct_tic(E);
- assert(fabs(E->T[1][3]-E->refstate.Tref[3])<1e-7);
+ assert(fabs(E->T[1][2]-(E->refstate.Tref[2]-lith_age_surface_anomaly(E,h,age)))<1e-7);
+ assert(fabs(lith_age_asml_thickness(E,1)/h-.003)<1e-8);
  E->flag_depth2[1]=.08;
  assert(fabs(lith_age_asml_thickness(E,1)/h-(.003+.997*.5))<1e-6);
  E->flag_depth2[1]=.2;

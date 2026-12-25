@@ -87,8 +87,8 @@ static double lith_age_old_temperature_weight(struct All_variables *E,
   return 0.5 * fraction;
 }
 
-/* Same signed trench geometry for ASML initialization and evolution.
- * flag_depth2 is signed distance / 1000 km; preserve the historical rule. */
+/* Trench taper for evolving assimilation only. Initial plate cooling
+ * uses the historical half-depth rule in lith_age_construct_tic. */
 static double lith_age_asml_thickness(struct All_variables *E, int nodeg)
 {
   double flag=E->flag_depth2[nodeg], dist=fabs(flag), factor;
@@ -139,6 +139,8 @@ static void validate_lith_age_asml(struct All_variables *E)
     parallel_process_termination();
   }
   if(E->parallel.me == 0) {
+    fprintf(stderr, "TA_init_half_H: initial HSC uses H/2 on the negative "
+            "trench side within 0.1 R, H elsewhere\n");
     fprintf(stderr, "Thermal assimilation TA: Tref-coupled HSC, "
             "surface amplitude=Tref_surface, H=%g R, exponential shape=%g; "
             "tau=%g Myr; once per accepted forward thermal step\n",
@@ -251,6 +253,8 @@ void lith_age_construct_tic(struct All_variables *E)
   double background_temperature, background_cmb_k, background_surface_k;
   double surface_hsc_delta;
   const double bottom_tbl_erf_inv = 1.8214;
+  /* Thermal age of the initial slab arc only. Plate cooling uses the age grid. */
+  const double initial_slab_age_Ma = 65.0;
   float age,age1,theta,phi,assim_depth,asm_depth,flag_depth2;
   void temperatures_conform_bcs();
 
@@ -361,6 +365,8 @@ void lith_age_construct_tic(struct All_variables *E)
   }
 
   /* Preserve the existing shallow HSC, initial-slab, mask and BC overlay. */
+  if(E->parallel.me == 0)
+    fprintf(stderr, "Initial slab arc thermal age = %.1f Ma\n", initial_slab_age_Ma);
   for(m=1;m<=E->sphere.caps_per_proc;m++)
     for(i=1;i<=noy;i++)
       for(j=1;j<=nox;j++)
@@ -371,6 +377,7 @@ void lith_age_construct_tic(struct All_variables *E)
 
           age1=E->age_t[nodeg];
 
+          /* Start with H/2 on the negative side within 0.1 R, H elsewhere. */
 	  dist=fabs(E->flag_depth2[nodeg])*1000.0/6371.0;
 	  if(dist>0.1 && age1>1000.0/E->data.scalet) /* Jiashun set craton to 2500 Ma */
 	      asm_depth=1.0;
@@ -381,8 +388,6 @@ void lith_age_construct_tic(struct All_variables *E)
           else
               asm_depth=1.0;
 	  assim_depth = asm_depth*E->control.lith_age_depth;
-          if(E->control.lith_age_asml)
-              assim_depth = lith_age_asml_thickness(E, nodeg);
 
           age1=effective_plate_age_nd(E,age1);
 	  if( r1 >= E->sphere.ro-assim_depth)
@@ -416,7 +421,7 @@ void lith_age_construct_tic(struct All_variables *E)
                 temp4=(r1-0.95)*(r1-0.95);
                 if(temp4<=temp1 && temp4>=temp3) {
                     dist2=0.05-sqrt(temp4+flag_depth2*flag_depth2);
-                    temp=dist2*0.5/sqrt(50.0/E->data.scalet);
+                    temp=dist2*0.5/sqrt(initial_slab_age_Ma/E->data.scalet);
                     E->T[m][node]=E->control.lith_age_mantle_temp * erf(temp);
                 }
            }
